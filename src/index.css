@@ -47,6 +47,111 @@
   }
 }
 
+@keyframes trend-marker-entrance {
+  0% {
+    opacity: 0;
+    transform: translateY(7px) scale(0.5);
+  }
+  62% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.07);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes trend-anchor-entrance {
+  0% {
+    opacity: 0;
+    transform: scale(0.25);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes trend-badge-entrance {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.76);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-1.5px) scale(1.05);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes trend-raw-marker-entrance {
+  0% {
+    opacity: 0;
+    transform: scale(0.3) rotate(-25deg);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.14) rotate(3deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes trend-marker-beacon-ripple {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.55);
+  }
+  70% {
+    opacity: 0.25;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.35);
+  }
+}
+
+@keyframes trend-marker-halo-breathe {
+  0%, 100% {
+    opacity: 0.9;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(1.16);
+  }
+}
+
+@keyframes trend-corridor-entrance {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes trend-refline-entrance {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 @layer utilities {
   .animate-high-load-shadow {
     animation: hud-high-load-pulse 1s ease-in-out infinite;
@@ -58,5 +163,82 @@
 
   .animate-hud-tap-ripple {
     animation: hud-tap-ripple 580ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .animate-trend-marker-entrance {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: trend-marker-entrance 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .animate-trend-anchor-entrance {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: trend-anchor-entrance 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .animate-trend-badge-entrance {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: trend-badge-entrance 460ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
+  }
+
+  .animate-trend-raw-entrance {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: trend-raw-marker-entrance 460ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .animate-trend-marker-beacon {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: trend-marker-beacon-ripple 1050ms cubic-bezier(0.22, 1, 0.36, 1) 2 both;
+  }
+
+  .animate-trend-marker-beacon-live {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: trend-marker-beacon-ripple 1150ms cubic-bezier(0.22, 1, 0.36, 1) 4 both;
+  }
+
+  .animate-trend-marker-beacon-secondary {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: trend-marker-beacon-ripple 1150ms cubic-bezier(0.22, 1, 0.36, 1) 260ms 3 both;
+  }
+
+  .animate-trend-marker-halo-live {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: trend-marker-halo-breathe 2s ease-in-out infinite;
+  }
+
+  .animate-trend-corridor-entrance {
+    animation: trend-corridor-entrance 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .animate-trend-refline-entrance {
+    animation: trend-refline-entrance 460ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-trend-marker-entrance,
+  .animate-trend-anchor-entrance,
+  .animate-trend-badge-entrance,
+  .animate-trend-raw-entrance,
+  .animate-trend-marker-halo-live,
+  .animate-trend-corridor-entrance,
+  .animate-trend-refline-entrance {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .animate-trend-marker-beacon,
+  .animate-trend-marker-beacon-live,
+  .animate-trend-marker-beacon-secondary {
+    animation: none !important;
+    opacity: 0 !important;
   }
 }

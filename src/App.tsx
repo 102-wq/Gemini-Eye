@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import {
   Activity,
   AlertTriangle,
+  ArrowLeftRight,
   BatteryCharging,
   Check,
   ChevronDown,
@@ -11,24 +12,29 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  Eye,
   FileCode,
   FileText,
   Filter,
   FolderGit2,
+  GitCompareArrows,
   Mail,
   Moon,
+  Pencil,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
   ShieldCheck,
   Smartphone,
+  StickyNote,
   Terminal,
   Trash2,
   TrendingUp,
   UserCheck,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   Area,
@@ -527,6 +533,54 @@ function loadPersistedTrendAutoDismissEnabled(): boolean {
   }
 }
 
+const DEFAULT_TREND_NOTIFICATION_DELAY_SEC = 30;
+const TREND_NOTIFICATION_DELAY_MIN_SEC = 0;
+const TREND_NOTIFICATION_DELAY_MAX_SEC = 300;
+const TREND_NOTIFICATION_DELAY_STORAGE_KEY = 'gemini_eye_trend_notification_delay_sec';
+const TREND_NOTIFICATION_DELAY_OPTIONS: Array<{
+  sec: number;
+  labelEn: string;
+  labelZh: string;
+}> = [
+  { sec: 0, labelEn: '0s (No Delay)', labelZh: '0s (不限制)' },
+  { sec: 15, labelEn: '15s', labelZh: '15 秒 (15s)' },
+  { sec: 30, labelEn: '30s (Default)', labelZh: '30 秒 (默认)' },
+  { sec: 60, labelEn: '60s (1m)', labelZh: '60 秒 (1m)' },
+  { sec: 180, labelEn: '3m (180s)', labelZh: '3 分钟 (3m)' },
+  { sec: 300, labelEn: '5m (300s)', labelZh: '5 分钟 (5m)' },
+];
+
+function clampTrendNotificationDelaySec(val: number): number {
+  if (!Number.isFinite(val)) return DEFAULT_TREND_NOTIFICATION_DELAY_SEC;
+  return Math.min(
+    TREND_NOTIFICATION_DELAY_MAX_SEC,
+    Math.max(TREND_NOTIFICATION_DELAY_MIN_SEC, Math.round(val))
+  );
+}
+
+function loadPersistedTrendNotificationDelaySec(): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return DEFAULT_TREND_NOTIFICATION_DELAY_SEC;
+    }
+    const raw = window.localStorage.getItem(TREND_NOTIFICATION_DELAY_STORAGE_KEY);
+    if (raw === null || raw.trim() === '') {
+      return DEFAULT_TREND_NOTIFICATION_DELAY_SEC;
+    }
+    return clampTrendNotificationDelaySec(Number(raw));
+  } catch {
+    return DEFAULT_TREND_NOTIFICATION_DELAY_SEC;
+  }
+}
+
+function formatTrendCooldownLabel(sec: number): string {
+  const safe = clampTrendNotificationDelaySec(sec);
+  if (safe === 0) return '0s (Off)';
+  if (safe < 60) return `${safe}s`;
+  if (safe % 60 === 0) return `${safe / 60}m`;
+  return `${Math.floor(safe / 60)}m ${safe % 60}s`;
+}
+
 const TREND_SOUND_ENABLED_STORAGE_KEY = 'gemini_eye_trend_sound_enabled';
 const TREND_SOUND_TONE_STORAGE_KEY = 'gemini_eye_trend_sound_tone';
 
@@ -635,6 +689,99 @@ function computeTriggerConfidenceFromWindow(
   return { confidencePct, eventCount30s, densityPerSec };
 }
 
+function formatStreakDuration(durationMs: number): string {
+  const safeMs = Math.max(0, Math.round(durationMs));
+  if (safeMs < 1000) {
+    return `${safeMs}ms`;
+  }
+  if (safeMs < 60_000) {
+    const secStr = (safeMs / 1000).toFixed(1).replace(/\.0$/, '');
+    return `${secStr}s`;
+  }
+  const mins = Math.floor(safeMs / 60_000);
+  const secs = Math.round((safeMs % 60_000) / 1000);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+const STREAK_DURATION_SHORT_MAX_MS = 10_000;
+const STREAK_DURATION_MEDIUM_MAX_MS = 60_000;
+
+function classifyStreakDurationTier(durationMs: number): 'short' | 'medium' | 'long' {
+  const safeMs = Math.max(0, Number(durationMs) || 0);
+  if (safeMs < STREAK_DURATION_SHORT_MAX_MS) return 'short';
+  if (safeMs < STREAK_DURATION_MEDIUM_MAX_MS) return 'medium';
+  return 'long';
+}
+
+const STREAK_COUNT_HEATMAP_BUCKETS = [
+  { key: '5+', label: '5x+' },
+  { key: '4', label: '4x' },
+  { key: '3', label: '3x' },
+  { key: '2', label: '2x' },
+] as const;
+
+const SCORE_DELTA_HEATMAP_BUCKETS = [
+  { key: 'lt2', label: '<2 pts', shortLabel: '<2' },
+  { key: '2to5', label: '2–5 pts', shortLabel: '2–5' },
+  { key: '5to10', label: '5–10 pts', shortLabel: '5–10' },
+  { key: '10to20', label: '10–20 pts', shortLabel: '10–20' },
+  { key: 'gte20', label: '>=20 pts', shortLabel: '>=20' },
+] as const;
+
+type StreakCountHeatmapKey = (typeof STREAK_COUNT_HEATMAP_BUCKETS)[number]['key'];
+type ScoreDeltaHeatmapKey = (typeof SCORE_DELTA_HEATMAP_BUCKETS)[number]['key'];
+
+function classifyStreakCountBucket(consecutiveIncreases: number): StreakCountHeatmapKey {
+  if (consecutiveIncreases >= 5) return '5+';
+  if (consecutiveIncreases === 4) return '4';
+  if (consecutiveIncreases === 3) return '3';
+  return '2';
+}
+
+function classifyScoreDeltaBucket(delta: number): ScoreDeltaHeatmapKey {
+  const safeDelta = Number(delta) || 0;
+  if (safeDelta < 2) return 'lt2';
+  if (safeDelta < 5) return '2to5';
+  if (safeDelta < 10) return '5to10';
+  if (safeDelta < 20) return '10to20';
+  return 'gte20';
+}
+
+function parseEventTrailSearchTokens(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  return trimmed
+    .split(/\s*(?:->|=>|>|,|\|)\s*|\s+/)
+    .map((t) => t.trim().toUpperCase())
+    .filter(Boolean);
+}
+
+function matchesEventTrailQuery(events: string[], query: string): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return true;
+  if (!Array.isArray(events) || events.length === 0) return false;
+  const upperEvents = events.map((ev) => ev.toUpperCase());
+  const joinedTrail = upperEvents.join(' -> ');
+  if (joinedTrail.includes(trimmed.toUpperCase())) {
+    return true;
+  }
+  const tokens = parseEventTrailSearchTokens(trimmed);
+  if (tokens.length === 0) return true;
+  let searchFrom = 0;
+  for (const token of tokens) {
+    let foundIdx = -1;
+    for (let i = searchFrom; i < upperEvents.length; i++) {
+      if (upperEvents[i].includes(token)) {
+        foundIdx = i;
+        break;
+      }
+    }
+    if (foundIdx === -1) return false;
+    searchFrom = foundIdx + 1;
+  }
+  return true;
+}
+
 const HIGH_USAGE_TREND_ENABLED_STORAGE_KEY = 'gemini_eye_high_usage_trend_enabled';
 
 function loadPersistedHighUsageTrendEnabled(): boolean {
@@ -643,6 +790,276 @@ function loadPersistedHighUsageTrendEnabled(): boolean {
       return true;
     }
     const raw = window.localStorage.getItem(HIGH_USAGE_TREND_ENABLED_STORAGE_KEY);
+    if (raw === null || raw.trim() === '') {
+      return true;
+    }
+    return raw !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+const TREND_OCCURRENCES_STORAGE_KEY = 'gemini_eye_trend_occurrences';
+
+interface HighUsageTrendOccurrence {
+  id: string;
+  consecutiveIncreases: number;
+  thresholdAtTrigger: number;
+  startScore: number;
+  curScore: number;
+  delta: number;
+  windowSec: number;
+  timeMs: string;
+  sessionTag: string;
+  events: string[];
+  scores: TrendSpikePoint[];
+  triggeredAtMs: number;
+  wasHighBatteryImpact: boolean;
+  highBatteryThresholdAtTrigger: number;
+  triggerConfidencePct: number;
+  preceding30sEvents: number;
+  preceding30sDensityPerSec: number;
+  streakDurationMs: number;
+  streakStartTimeMs: string;
+  note?: string;
+  noteUpdatedAtMs?: number;
+}
+
+function parsePersistedTrendOccurrences(raw: string | null): HighUsageTrendOccurrence[] {
+  if (!raw || raw.trim() === '') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid: HighUsageTrendOccurrence[] = [];
+    for (const item of parsed) {
+      if (
+        !item ||
+        typeof item !== 'object' ||
+        typeof item.id !== 'string' ||
+        typeof item.triggeredAtMs !== 'number' ||
+        !Number.isFinite(item.triggeredAtMs)
+      ) {
+        continue;
+      }
+      valid.push({
+        id: item.id,
+        consecutiveIncreases: Number(item.consecutiveIncreases) || 0,
+        thresholdAtTrigger: Number(item.thresholdAtTrigger) || 3,
+        startScore: Number(item.startScore) || 0,
+        curScore: Number(item.curScore) || 0,
+        delta: Number(item.delta) || 0,
+        windowSec: Number(item.windowSec) || 0,
+        timeMs: typeof item.timeMs === 'string' ? item.timeMs : '',
+        sessionTag: typeof item.sessionTag === 'string' ? item.sessionTag : 'default',
+        events: Array.isArray(item.events)
+          ? item.events.filter((ev: unknown): ev is string => typeof ev === 'string')
+          : [],
+        scores: Array.isArray(item.scores)
+          ? item.scores.filter(
+              (pt: unknown): pt is TrendSpikePoint =>
+                Boolean(pt) &&
+                typeof pt === 'object' &&
+                typeof (pt as TrendSpikePoint).score === 'number' &&
+                typeof (pt as TrendSpikePoint).time === 'string'
+            )
+          : [],
+        triggeredAtMs: item.triggeredAtMs,
+        wasHighBatteryImpact: Boolean(item.wasHighBatteryImpact),
+        highBatteryThresholdAtTrigger: Number(item.highBatteryThresholdAtTrigger) || 75,
+        triggerConfidencePct: Number(item.triggerConfidencePct) || 0,
+        preceding30sEvents: Number(item.preceding30sEvents) || 0,
+        preceding30sDensityPerSec: Number(item.preceding30sDensityPerSec) || 0,
+        streakDurationMs: Number(item.streakDurationMs) || 0,
+        streakStartTimeMs: typeof item.streakStartTimeMs === 'string' ? item.streakStartTimeMs : '',
+        ...(typeof item.note === 'string' && item.note.trim().length > 0
+          ? { note: item.note }
+          : {}),
+        ...(typeof item.noteUpdatedAtMs === 'number' && Number.isFinite(item.noteUpdatedAtMs)
+          ? { noteUpdatedAtMs: item.noteUpdatedAtMs }
+          : {}),
+      });
+      if (valid.length >= 20) break;
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+function loadPersistedTrendOccurrences(): HighUsageTrendOccurrence[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return [];
+    }
+    return parsePersistedTrendOccurrences(
+      window.localStorage.getItem(TREND_OCCURRENCES_STORAGE_KEY)
+    );
+  } catch {
+    return [];
+  }
+}
+
+interface TrendComparisonPoint {
+  axisKey: string;
+  axisLabel: string;
+  stepIndex: number;
+  progressPct: number;
+  scoreA: number | null;
+  timeA: string | null;
+  eventA: string | null;
+  stepDeltaA: number | null;
+  scoreB: number | null;
+  timeB: string | null;
+  eventB: string | null;
+  stepDeltaB: number | null;
+}
+
+function normalizeOccurrenceTrajectory(occ: HighUsageTrendOccurrence): TrendSpikePoint[] {
+  if (occ.scores && occ.scores.length > 0) {
+    return occ.scores.map((pt) => ({
+      time: pt.time || occ.timeMs,
+      score: Math.round((Number(pt.score) || 0) * 100) / 100,
+      event: pt.event || 'SAMPLE',
+    }));
+  }
+  const fallbackStartEvent = occ.events[0] ?? 'STREAK_START';
+  const fallbackEndEvent = occ.events[occ.events.length - 1] ?? 'TREND_TRIGGER';
+  return [
+    {
+      time: occ.streakStartTimeMs || occ.timeMs,
+      score: Math.round((Number(occ.startScore) || 0) * 100) / 100,
+      event: fallbackStartEvent,
+    },
+    {
+      time: occ.timeMs,
+      score: Math.round((Number(occ.curScore) || 0) * 100) / 100,
+      event: fallbackEndEvent,
+    },
+  ];
+}
+
+function buildTrendComparisonChartData(
+  occA: HighUsageTrendOccurrence,
+  occB: HighUsageTrendOccurrence,
+  axisMode: 'steps' | 'progress'
+): TrendComparisonPoint[] {
+  const ptsA = normalizeOccurrenceTrajectory(occA);
+  const ptsB = normalizeOccurrenceTrajectory(occB);
+
+  if (axisMode === 'steps') {
+    const maxLen = Math.max(ptsA.length, ptsB.length, 1);
+    const rows: TrendComparisonPoint[] = [];
+    for (let i = 0; i < maxLen; i++) {
+      const a = ptsA[i] ?? null;
+      const prevA = i > 0 ? ptsA[i - 1] ?? null : null;
+      const b = ptsB[i] ?? null;
+      const prevB = i > 0 ? ptsB[i - 1] ?? null : null;
+      rows.push({
+        axisKey: `S${i + 1}`,
+        axisLabel: `#${i + 1}`,
+        stepIndex: i + 1,
+        progressPct: maxLen > 1 ? Math.round((i / (maxLen - 1)) * 100) : 100,
+        scoreA: a ? a.score : null,
+        timeA: a ? a.time : null,
+        eventA: a ? a.event : null,
+        stepDeltaA: a && prevA ? Math.round((a.score - prevA.score) * 100) / 100 : null,
+        scoreB: b ? b.score : null,
+        timeB: b ? b.time : null,
+        eventB: b ? b.event : null,
+        stepDeltaB: b && prevB ? Math.round((b.score - prevB.score) * 100) / 100 : null,
+      });
+    }
+    return rows;
+  }
+
+  const interpolateAtPct = (
+    pts: TrendSpikePoint[],
+    pct: number
+  ): { score: number; time: string; event: string; stepDelta: number | null } => {
+    if (pts.length === 1) {
+      return { score: pts[0].score, time: pts[0].time, event: pts[0].event, stepDelta: null };
+    }
+    const ratio = (pct / 100) * (pts.length - 1);
+    const lowIdx = Math.floor(ratio);
+    const highIdx = Math.min(pts.length - 1, Math.ceil(ratio));
+    const frac = ratio - lowIdx;
+    const score =
+      lowIdx === highIdx
+        ? pts[lowIdx].score
+        : Math.round((pts[lowIdx].score + (pts[highIdx].score - pts[lowIdx].score) * frac) * 100) /
+          100;
+    const nearestIdx = Math.round(ratio);
+    const nearest = pts[nearestIdx] ?? pts[lowIdx];
+    const stepDelta =
+      nearestIdx > 0
+        ? Math.round((nearest.score - pts[nearestIdx - 1].score) * 100) / 100
+        : null;
+    return {
+      score,
+      time: nearest.time,
+      event: nearest.event,
+      stepDelta,
+    };
+  };
+
+  const pctSteps = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+  return pctSteps.map((pct, idx) => {
+    const a = interpolateAtPct(ptsA, pct);
+    const b = interpolateAtPct(ptsB, pct);
+    return {
+      axisKey: `${pct}%`,
+      axisLabel: `${pct}%`,
+      stepIndex: idx + 1,
+      progressPct: pct,
+      scoreA: a.score,
+      timeA: a.time,
+      eventA: a.event,
+      stepDeltaA: a.stepDelta,
+      scoreB: b.score,
+      timeB: b.time,
+      eventB: b.event,
+      stepDeltaB: b.stepDelta,
+    };
+  });
+}
+
+function computeEventTrailComparison(eventsA: string[], eventsB: string[]) {
+  const setA = new Set(eventsA);
+  const setB = new Set(eventsB);
+  const sharedSet = new Set<string>();
+  for (const ev of setA) {
+    if (setB.has(ev)) sharedSet.add(ev);
+  }
+  const sharedEvents = Array.from(sharedSet);
+  const onlyInA = Array.from(setA).filter((ev) => !setB.has(ev));
+  const onlyInB = Array.from(setB).filter((ev) => !setA.has(ev));
+  const unionSize = new Set([...eventsA, ...eventsB]).size;
+  const similarityPct =
+    unionSize === 0 ? 100 : Math.round((sharedEvents.length / unionSize) * 100);
+  const commonLen = Math.min(eventsA.length, eventsB.length);
+  let alignedMatches = 0;
+  for (let i = 0; i < commonLen; i++) {
+    if (eventsA[i] === eventsB[i]) alignedMatches += 1;
+  }
+  return {
+    sharedSet,
+    sharedEvents,
+    onlyInA,
+    onlyInB,
+    similarityPct,
+    alignedMatches,
+    commonLen,
+  };
+}
+
+const TREND_AUTO_REFRESH_ENABLED_STORAGE_KEY = 'gemini_eye_trend_auto_refresh_enabled';
+
+function loadPersistedTrendAutoRefreshEnabled(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return true;
+    }
+    const raw = window.localStorage.getItem(TREND_AUTO_REFRESH_ENABLED_STORAGE_KEY);
     if (raw === null || raw.trim() === '') {
       return true;
     }
@@ -719,6 +1136,9 @@ export default function App() {
   );
   const [trendAutoDismissSec, setTrendAutoDismissSec] = useState<number>(() =>
     loadPersistedTrendAutoDismissSec()
+  );
+  const [trendNotificationDelaySec, setTrendNotificationDelaySec] = useState<number>(() =>
+    loadPersistedTrendNotificationDelaySec()
   );
   const [trendSoundEnabled, setTrendSoundEnabled] = useState<boolean>(() =>
     loadPersistedTrendSoundEnabled()
@@ -803,26 +1223,8 @@ export default function App() {
     triggeredAtMs: number;
   } | null>(null);
   const [highUsageTrendOccurrences, setHighUsageTrendOccurrences] = useState<
-    Array<{
-      id: string;
-      consecutiveIncreases: number;
-      thresholdAtTrigger: number;
-      startScore: number;
-      curScore: number;
-      delta: number;
-      windowSec: number;
-      timeMs: string;
-      sessionTag: string;
-      events: string[];
-      scores: TrendSpikePoint[];
-      triggeredAtMs: number;
-      wasHighBatteryImpact: boolean;
-      highBatteryThresholdAtTrigger: number;
-      triggerConfidencePct: number;
-      preceding30sEvents: number;
-      preceding30sDensityPerSec: number;
-    }>
-  >([]);
+    HighUsageTrendOccurrence[]
+  >(loadPersistedTrendOccurrences);
   const [trendOccurrencesExpanded, setTrendOccurrencesExpanded] = useState<boolean>(true);
   const [trendOccurrenceTimeRange, setTrendOccurrenceTimeRange] = useState<
     '15M' | '1H' | '6H' | '24H' | 'ALL'
@@ -841,6 +1243,46 @@ export default function App() {
   const [trendAnalysisShowRaw, setTrendAnalysisShowRaw] = useState<boolean>(true);
   const [trendAnalysisShowCorridors, setTrendAnalysisShowCorridors] = useState<boolean>(true);
   const [selectedTrendTriggerId, setSelectedTrendTriggerId] = useState<string | null>(null);
+  const [selectedHeatmapHour, setSelectedHeatmapHour] = useState<number | null>(null);
+  const [hoveredHeatmapHour, setHoveredHeatmapHour] = useState<number | null>(null);
+  const [selectedCorrelationCell, setSelectedCorrelationCell] = useState<string | null>(null);
+  const [hoveredCorrelationCell, setHoveredCorrelationCell] = useState<string | null>(null);
+  const [trendEventTrailQuery, setTrendEventTrailQuery] = useState<string>('');
+  const [editingTrendNoteId, setEditingTrendNoteId] = useState<string | null>(null);
+  const [trendNoteDraft, setTrendNoteDraft] = useState<string>('');
+  const [trendCsvPreviewOpen, setTrendCsvPreviewOpen] = useState<boolean>(false);
+  const [trendCsvPreviewViewMode, setTrendCsvPreviewViewMode] = useState<'table' | 'raw'>('table');
+  const [trendCsvPreviewCopied, setTrendCsvPreviewCopied] = useState<boolean>(false);
+  const [trendCompareIds, setTrendCompareIds] = useState<[string | null, string | null]>([
+    null,
+    null,
+  ]);
+  const [trendCompareModalOpen, setTrendCompareModalOpen] = useState<boolean>(false);
+  const [trendCompareChartAxis, setTrendCompareChartAxis] = useState<'steps' | 'progress'>(
+    'steps'
+  );
+  const [trendConfidenceFilter, setTrendConfidenceFilter] = useState<{
+    high: boolean;
+    medium: boolean;
+    low: boolean;
+  }>({
+    high: true,
+    medium: true,
+    low: true,
+  });
+  const [trendStreakDurationFilter, setTrendStreakDurationFilter] = useState<{
+    short: boolean;
+    medium: boolean;
+    long: boolean;
+  }>({
+    short: true,
+    medium: true,
+    long: true,
+  });
+  const [trendAutoRefreshEnabled, setTrendAutoRefreshEnabled] = useState<boolean>(
+    loadPersistedTrendAutoRefreshEnabled
+  );
+  const [trendLastAutoRefreshAtMs, setTrendLastAutoRefreshAtMs] = useState<number | null>(null);
   const [consoleFilter, setConsoleFilter] = useState<'ALL' | 'ZERO_GUARD' | 'LINK_ANOMALY' | 'BATTERY_IMPACT'>('ALL');
   const bgWakeupCountRef = useRef<number>(0);
   const fgDispatchCountRef = useRef<number>(1);
@@ -880,8 +1322,12 @@ export default function App() {
   trendEmailEnabledRef.current = trendEmailEnabled;
   const trendEmailRecipientRef = useRef<string>(trendEmailRecipient);
   trendEmailRecipientRef.current = trendEmailRecipient;
+  const trendNotificationDelaySecRef = useRef<number>(trendNotificationDelaySec);
+  trendNotificationDelaySecRef.current = trendNotificationDelaySec;
   const audioContextRef = useRef<AudioContext | null>(null);
   const highUsageTrendAlertedStreakRef = useRef<number>(0);
+  const lastTrendAlertTriggeredAtMsRef = useRef<number>(0);
+  const lastTrendAlertStreakStartTsRef = useRef<number | null>(null);
   const fullEnergyTimelineRef = useRef<EnergyTimelineEntry[]>([
     {
       index: 1,
@@ -1389,30 +1835,44 @@ export default function App() {
     } else if (pruned.length > 0) {
       const startSample = pruned[startIdx];
       const latestSample = pruned[pruned.length - 1];
-      const delta = Math.round((latestSample.score - startSample.score) * 100) / 100;
-      const windowSec = Math.max(1, Math.round((nowTs - startSample.ts) / 1000));
-      const timeMs = formatFullTimestampMs(new Date(nowTs));
-      const sess = activeSessionRef.current.sessionTag;
-      const trailEvents = pruned.slice(startIdx).map((s) => s.event);
-      const spikeSlice = pruned.slice(Math.max(0, startIdx - 1));
-      const spikeScores = buildTrendSpikePoints(spikeSlice);
-      setHighUsageTrendAlert((prev) => ({
-        consecutiveIncreases: streak,
-        startScore: startSample.score,
-        curScore: latestSample.score,
-        delta,
-        windowSec,
-        timeMs,
-        sessionTag: sess,
-        events: trailEvents,
-        scores: spikeScores,
-        triggeredAtMs: prev ? prev.triggeredAtMs : nowTs,
-      }));
+      const cooldownMs = clampTrendNotificationDelaySec(trendNotificationDelaySecRef.current) * 1000;
+      const isSameStreakInCooldown =
+        cooldownMs > 0 &&
+        lastTrendAlertStreakStartTsRef.current === startSample.ts &&
+        nowTs - lastTrendAlertTriggeredAtMsRef.current < cooldownMs;
+
       if (streak > highUsageTrendAlertedStreakRef.current) {
         highUsageTrendAlertedStreakRef.current = streak;
+        if (isSameStreakInCooldown) {
+          return;
+        }
+        lastTrendAlertTriggeredAtMsRef.current = nowTs;
+        lastTrendAlertStreakStartTsRef.current = startSample.ts;
+
+        const delta = Math.round((latestSample.score - startSample.score) * 100) / 100;
+        const windowSec = Math.max(1, Math.round((nowTs - startSample.ts) / 1000));
+        const timeMs = formatFullTimestampMs(new Date(nowTs));
+        const sess = activeSessionRef.current.sessionTag;
+        const trailEvents = pruned.slice(startIdx).map((s) => s.event);
+        const spikeSlice = pruned.slice(Math.max(0, startIdx - 1));
+        const spikeScores = buildTrendSpikePoints(spikeSlice);
+        setHighUsageTrendAlert((prev) => ({
+          consecutiveIncreases: streak,
+          startScore: startSample.score,
+          curScore: latestSample.score,
+          delta,
+          windowSec,
+          timeMs,
+          sessionTag: sess,
+          events: trailEvents,
+          scores: spikeScores,
+          triggeredAtMs: prev ? prev.triggeredAtMs : nowTs,
+        }));
         const highThresholdAtTrigger = highBatteryImpactThresholdRef.current;
         const wasHighBatteryImpact = latestSample.score >= highThresholdAtTrigger;
         const confidence = computeTriggerConfidenceFromWindow(pruned, nowTs);
+        const streakDurationMs = Math.max(0, nowTs - startSample.ts);
+        const streakStartTimeMs = formatFullTimestampMs(new Date(startSample.ts));
         setHighUsageTrendOccurrences((prev) => [
           {
             id: `trend-${nowTs}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1432,6 +1892,8 @@ export default function App() {
             triggerConfidencePct: confidence.confidencePct,
             preceding30sEvents: confidence.eventCount30s,
             preceding30sDensityPerSec: confidence.densityPerSec,
+            streakDurationMs,
+            streakStartTimeMs,
           },
           ...prev,
         ].slice(0, 20));
@@ -1458,6 +1920,7 @@ export default function App() {
 
   useEffect(() => {
     const normalizedSec = clampTrendAutoDismissSec(trendAutoDismissSec);
+    const normalizedDelaySec = clampTrendNotificationDelaySec(trendNotificationDelaySec);
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(
@@ -1465,11 +1928,15 @@ export default function App() {
           String(trendAutoDismissEnabled)
         );
         window.localStorage.setItem(TREND_AUTO_DISMISS_SEC_STORAGE_KEY, String(normalizedSec));
+        window.localStorage.setItem(
+          TREND_NOTIFICATION_DELAY_STORAGE_KEY,
+          String(normalizedDelaySec)
+        );
       }
     } catch {
       // Ignore storage quota or sandbox restrictions
     }
-  }, [trendAutoDismissEnabled, trendAutoDismissSec]);
+  }, [trendAutoDismissEnabled, trendAutoDismissSec, trendNotificationDelaySec]);
 
   useEffect(() => {
     if (!highUsageTrendAlert || !trendAutoDismissEnabled) {
@@ -1549,16 +2016,68 @@ export default function App() {
               ? 6 * 60 * 60 * 1000
               : 24 * 60 * 60 * 1000);
 
-    const rangeOccurrences =
+    const dateRangeOccurrences =
       cutoffMs === null
         ? highUsageTrendOccurrences
         : highUsageTrendOccurrences.filter((occ) => occ.triggeredAtMs >= cutoffMs);
 
+    const confidenceCounts = {
+      high: 0,
+      medium: 0,
+      low: 0,
+    };
+    const streakDurationCounts = {
+      short: 0,
+      medium: 0,
+      long: 0,
+    };
+    const matchesConfidenceFilter = (pct: number): boolean =>
+      pct >= 80
+        ? trendConfidenceFilter.high
+        : pct >= 55
+          ? trendConfidenceFilter.medium
+          : trendConfidenceFilter.low;
+    const matchesStreakDurationFilter = (durationMs: number): boolean => {
+      const tier = classifyStreakDurationTier(durationMs);
+      return tier === 'short'
+        ? trendStreakDurationFilter.short
+        : tier === 'medium'
+          ? trendStreakDurationFilter.medium
+          : trendStreakDurationFilter.long;
+    };
+    const matchesOccurrenceFilters = (occ: HighUsageTrendOccurrence): boolean =>
+      matchesConfidenceFilter(occ.triggerConfidencePct) &&
+      matchesStreakDurationFilter(occ.streakDurationMs);
+
+    for (const occ of dateRangeOccurrences) {
+      if (occ.triggerConfidencePct >= 80) {
+        confidenceCounts.high += 1;
+      } else if (occ.triggerConfidencePct >= 55) {
+        confidenceCounts.medium += 1;
+      } else {
+        confidenceCounts.low += 1;
+      }
+      const durationTier = classifyStreakDurationTier(occ.streakDurationMs);
+      streakDurationCounts[durationTier] += 1;
+    }
+
+    const allConfidenceEnabled =
+      trendConfidenceFilter.high && trendConfidenceFilter.medium && trendConfidenceFilter.low;
+    const allDurationEnabled =
+      trendStreakDurationFilter.short &&
+      trendStreakDurationFilter.medium &&
+      trendStreakDurationFilter.long;
+    const rangeOccurrences =
+      allConfidenceEnabled && allDurationEnabled
+        ? dateRangeOccurrences
+        : dateRangeOccurrences.filter(matchesOccurrenceFilters);
+
     type TrendOccurrenceItem = (typeof highUsageTrendOccurrences)[number];
     const matchedOccByTimelinePos = new Map<number, TrendOccurrenceItem>();
+    const filteredOutTriggerPositions = new Set<number>();
     const assignedTimelinePositions = new Set<number>();
 
-    for (const occ of rangeOccurrences) {
+    for (const occ of dateRangeOccurrences) {
       let bestPos = -1;
       let bestDist = Infinity;
       const lastEvent = occ.events[occ.events.length - 1];
@@ -1578,7 +2097,11 @@ export default function App() {
       }
       if (bestPos >= 0) {
         assignedTimelinePositions.add(bestPos);
-        matchedOccByTimelinePos.set(bestPos, occ);
+        if (matchesOccurrenceFilters(occ)) {
+          matchedOccByTimelinePos.set(bestPos, occ);
+        } else {
+          filteredOutTriggerPositions.add(bestPos);
+        }
       }
     }
 
@@ -1591,6 +2114,8 @@ export default function App() {
         totalCount: number;
         streakStepCount: number;
         triggerInvolvementCount: number;
+        triggerDurationSumMs: number;
+        triggerDurationCount: number;
         deltaSum: number;
         maxDelta: number;
       }
@@ -1615,7 +2140,11 @@ export default function App() {
         highUsageTrendEnabled && runningStreak >= streakTarget && !isResetEvent;
       const isTriggerPoint =
         Boolean(matchedOcc) ||
-        (highUsageTrendEnabled && runningStreak === streakTarget && !isResetEvent);
+        (!filteredOutTriggerPositions.has(idx) &&
+          allConfidenceEnabled &&
+          highUsageTrendEnabled &&
+          runningStreak === streakTarget &&
+          !isResetEvent);
 
       return {
         pos: idx,
@@ -1658,6 +2187,8 @@ export default function App() {
         totalCount: 0,
         streakStepCount: 0,
         triggerInvolvementCount: 0,
+        triggerDurationSumMs: 0,
+        triggerDurationCount: 0,
         deltaSum: 0,
         maxDelta: 0,
       };
@@ -1674,10 +2205,13 @@ export default function App() {
 
     for (const occ of rangeOccurrences) {
       const uniqueEvents = Array.from(new Set(occ.events));
+      const safeDurMs = Math.max(0, Number(occ.streakDurationMs) || 0);
       for (const ev of uniqueEvents) {
         const stat = eventStatsMap.get(ev);
         if (stat) {
           stat.triggerInvolvementCount += 1;
+          stat.triggerDurationSumMs += safeDurMs;
+          stat.triggerDurationCount += 1;
         }
       }
     }
@@ -1704,6 +2238,10 @@ export default function App() {
       .map((s) => ({
         ...s,
         avgDelta: s.totalCount > 0 ? Math.round((s.deltaSum / s.totalCount) * 100) / 100 : 0,
+        avgStreakDurationMs:
+          s.triggerDurationCount > 0
+            ? Math.round(s.triggerDurationSumMs / s.triggerDurationCount)
+            : 0,
       }))
       .sort(
         (a, b) =>
@@ -1717,16 +2255,355 @@ export default function App() {
     const topCorrelatedEvent =
       eventStats.find((s) => s.triggerInvolvementCount > 0 || s.streakStepCount > 0) ?? null;
 
+    const hourlyDensity = Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      label: `${String(hour).padStart(2, '0')}:00`,
+      rangeLabel: `${String(hour).padStart(2, '0')}:00–${String(hour).padStart(2, '0')}:59`,
+      shortLabel: String(hour).padStart(2, '0'),
+      count: 0,
+      highImpactCount: 0,
+      confidenceSum: 0,
+      avgConfidencePct: 0,
+      latestOccId: null as string | null,
+      latestTimeMs: null as string | null,
+      intensityLevel: 0 as 0 | 1 | 2 | 3 | 4,
+    }));
+
+    for (const occ of rangeOccurrences) {
+      const hour = new Date(occ.triggeredAtMs).getHours();
+      const bucket = hourlyDensity[hour];
+      if (!bucket) continue;
+      bucket.count += 1;
+      if (occ.wasHighBatteryImpact ?? occ.curScore >= highBatteryImpactThreshold) {
+        bucket.highImpactCount += 1;
+      }
+      bucket.confidenceSum += occ.triggerConfidencePct;
+      if (!bucket.latestOccId) {
+        bucket.latestOccId = occ.id;
+        bucket.latestTimeMs = occ.timeMs;
+      }
+    }
+
+    let maxHourlyCount = 0;
+    let activeHourCount = 0;
+    let peakHourBucket: (typeof hourlyDensity)[number] | null = null;
+    for (const bucket of hourlyDensity) {
+      if (bucket.count > 0) {
+        activeHourCount += 1;
+        bucket.avgConfidencePct = Math.round(bucket.confidenceSum / bucket.count);
+      }
+      if (bucket.count > maxHourlyCount) {
+        maxHourlyCount = bucket.count;
+        peakHourBucket = bucket;
+      }
+    }
+
+    if (maxHourlyCount > 0) {
+      for (const bucket of hourlyDensity) {
+        if (bucket.count === 0) {
+          bucket.intensityLevel = 0;
+        } else {
+          const ratio = bucket.count / maxHourlyCount;
+          bucket.intensityLevel =
+            ratio <= 0.25 ? 1 : ratio <= 0.5 ? 2 : ratio <= 0.75 ? 3 : 4;
+        }
+      }
+    }
+
+    const tierAccum: Record<
+      'short' | 'medium' | 'long',
+      {
+        count: number;
+        durationSumMs: number;
+        maxDurationMs: number;
+        deltaSum: number;
+        confidenceSum: number;
+      }
+    > = {
+      short: { count: 0, durationSumMs: 0, maxDurationMs: 0, deltaSum: 0, confidenceSum: 0 },
+      medium: { count: 0, durationSumMs: 0, maxDurationMs: 0, deltaSum: 0, confidenceSum: 0 },
+      long: { count: 0, durationSumMs: 0, maxDurationMs: 0, deltaSum: 0, confidenceSum: 0 },
+    };
+
+    for (const occ of dateRangeOccurrences) {
+      const tier = classifyStreakDurationTier(occ.streakDurationMs);
+      const safeDur = Math.max(0, Number(occ.streakDurationMs) || 0);
+      const bucket = tierAccum[tier];
+      bucket.count += 1;
+      bucket.durationSumMs += safeDur;
+      if (safeDur > bucket.maxDurationMs) {
+        bucket.maxDurationMs = safeDur;
+      }
+      bucket.deltaSum += Number(occ.delta) || 0;
+      bucket.confidenceSum += Number(occ.triggerConfidencePct) || 0;
+    }
+
+    const totalDateRangeOcc = dateRangeOccurrences.length;
+    const streakDurationBreakdown = (['short', 'medium', 'long'] as const).map((tier) => {
+      const b = tierAccum[tier];
+      return {
+        tier,
+        count: b.count,
+        sharePct: totalDateRangeOcc > 0 ? Math.round((b.count / totalDateRangeOcc) * 100) : 0,
+        avgDurationMs: b.count > 0 ? Math.round(b.durationSumMs / b.count) : 0,
+        maxDurationMs: b.maxDurationMs,
+        avgDelta: b.count > 0 ? b.deltaSum / b.count : 0,
+        avgConfidencePct: b.count > 0 ? Math.round(b.confidenceSum / b.count) : 0,
+      };
+    });
+
+    const totalDurationSumMs =
+      tierAccum.short.durationSumMs +
+      tierAccum.medium.durationSumMs +
+      tierAccum.long.durationSumMs;
+    const totalDeltaSum =
+      tierAccum.short.deltaSum + tierAccum.medium.deltaSum + tierAccum.long.deltaSum;
+    const totalConfidenceSum =
+      tierAccum.short.confidenceSum +
+      tierAccum.medium.confidenceSum +
+      tierAccum.long.confidenceSum;
+    const streakDurationOverall = {
+      count: totalDateRangeOcc,
+      avgDurationMs:
+        totalDateRangeOcc > 0 ? Math.round(totalDurationSumMs / totalDateRangeOcc) : 0,
+      maxDurationMs: Math.max(
+        tierAccum.short.maxDurationMs,
+        tierAccum.medium.maxDurationMs,
+        tierAccum.long.maxDurationMs
+      ),
+      avgDelta: totalDateRangeOcc > 0 ? totalDeltaSum / totalDateRangeOcc : 0,
+      avgConfidencePct:
+        totalDateRangeOcc > 0 ? Math.round(totalConfidenceSum / totalDateRangeOcc) : 0,
+    };
+
+    type CorrelationMatrixCell = {
+      key: string;
+      streakKey: StreakCountHeatmapKey;
+      streakLabel: string;
+      deltaKey: ScoreDeltaHeatmapKey;
+      deltaLabel: string;
+      deltaShortLabel: string;
+      totalCount: number;
+      highLoadCount: number;
+      highLoadRatePct: number;
+      confidenceSum: number;
+      avgConfidencePct: number;
+      deltaSum: number;
+      avgDelta: number;
+      latestOccId: string | null;
+      intensityLevel: 0 | 1 | 2 | 3 | 4;
+    };
+
+    const correlationCellMap = new Map<string, CorrelationMatrixCell>();
+    for (const sBucket of STREAK_COUNT_HEATMAP_BUCKETS) {
+      for (const dBucket of SCORE_DELTA_HEATMAP_BUCKETS) {
+        const key = `${sBucket.key}:${dBucket.key}`;
+        correlationCellMap.set(key, {
+          key,
+          streakKey: sBucket.key,
+          streakLabel: sBucket.label,
+          deltaKey: dBucket.key,
+          deltaLabel: dBucket.label,
+          deltaShortLabel: dBucket.shortLabel,
+          totalCount: 0,
+          highLoadCount: 0,
+          highLoadRatePct: 0,
+          confidenceSum: 0,
+          avgConfidencePct: 0,
+          deltaSum: 0,
+          avgDelta: 0,
+          latestOccId: null,
+          intensityLevel: 0,
+        });
+      }
+    }
+
+    const streakMarginalMap = new Map<
+      StreakCountHeatmapKey,
+      { key: StreakCountHeatmapKey; label: string; totalCount: number; highLoadCount: number; highLoadRatePct: number }
+    >(
+      STREAK_COUNT_HEATMAP_BUCKETS.map((b) => [
+        b.key,
+        { key: b.key, label: b.label, totalCount: 0, highLoadCount: 0, highLoadRatePct: 0 },
+      ])
+    );
+
+    const deltaMarginalMap = new Map<
+      ScoreDeltaHeatmapKey,
+      {
+        key: ScoreDeltaHeatmapKey;
+        label: string;
+        shortLabel: string;
+        totalCount: number;
+        highLoadCount: number;
+        highLoadRatePct: number;
+      }
+    >(
+      SCORE_DELTA_HEATMAP_BUCKETS.map((b) => [
+        b.key,
+        {
+          key: b.key,
+          label: b.label,
+          shortLabel: b.shortLabel,
+          totalCount: 0,
+          highLoadCount: 0,
+          highLoadRatePct: 0,
+        },
+      ])
+    );
+
+    let totalCorrHighLoadCount = 0;
+    for (const occ of rangeOccurrences) {
+      const sKey = classifyStreakCountBucket(occ.consecutiveIncreases);
+      const dKey = classifyScoreDeltaBucket(occ.delta);
+      const cellKey = `${sKey}:${dKey}`;
+      const cell = correlationCellMap.get(cellKey);
+      const isHighLoad =
+        occ.wasHighBatteryImpact ?? occ.curScore >= highBatteryImpactThreshold;
+      if (isHighLoad) {
+        totalCorrHighLoadCount += 1;
+      }
+      if (cell) {
+        cell.totalCount += 1;
+        if (isHighLoad) cell.highLoadCount += 1;
+        cell.confidenceSum += Number(occ.triggerConfidencePct) || 0;
+        cell.deltaSum += Number(occ.delta) || 0;
+        if (!cell.latestOccId) {
+          cell.latestOccId = occ.id;
+        }
+      }
+      const sMarg = streakMarginalMap.get(sKey);
+      if (sMarg) {
+        sMarg.totalCount += 1;
+        if (isHighLoad) sMarg.highLoadCount += 1;
+      }
+      const dMarg = deltaMarginalMap.get(dKey);
+      if (dMarg) {
+        dMarg.totalCount += 1;
+        if (isHighLoad) dMarg.highLoadCount += 1;
+      }
+    }
+
+    let maxCellHighLoadCount = 0;
+    let hotspotCorrelationCell: CorrelationMatrixCell | null = null;
+    for (const cell of correlationCellMap.values()) {
+      if (cell.totalCount > 0) {
+        cell.highLoadRatePct = Math.round((cell.highLoadCount / cell.totalCount) * 100);
+        cell.avgConfidencePct = Math.round(cell.confidenceSum / cell.totalCount);
+        cell.avgDelta = cell.deltaSum / cell.totalCount;
+      }
+      if (cell.highLoadCount > maxCellHighLoadCount) {
+        maxCellHighLoadCount = cell.highLoadCount;
+      }
+      if (
+        cell.highLoadCount > 0 &&
+        (!hotspotCorrelationCell ||
+          cell.highLoadCount > hotspotCorrelationCell.highLoadCount ||
+          (cell.highLoadCount === hotspotCorrelationCell.highLoadCount &&
+            cell.highLoadRatePct > hotspotCorrelationCell.highLoadRatePct) ||
+          (cell.highLoadCount === hotspotCorrelationCell.highLoadCount &&
+            cell.highLoadRatePct === hotspotCorrelationCell.highLoadRatePct &&
+            cell.totalCount > hotspotCorrelationCell.totalCount))
+      ) {
+        hotspotCorrelationCell = cell;
+      }
+    }
+
+    for (const cell of correlationCellMap.values()) {
+      if (cell.highLoadCount === 0) {
+        cell.intensityLevel = 0;
+      } else {
+        const rateRatio = cell.highLoadRatePct / 100;
+        const volumeRatio =
+          maxCellHighLoadCount > 0 ? cell.highLoadCount / maxCellHighLoadCount : 0;
+        const composite = rateRatio * 0.65 + volumeRatio * 0.35;
+        cell.intensityLevel =
+          composite >= 0.8 || (cell.highLoadRatePct === 100 && cell.highLoadCount >= 2)
+            ? 4
+            : composite >= 0.55
+              ? 3
+              : composite >= 0.3
+                ? 2
+                : 1;
+      }
+    }
+
+    const streakMarginals = STREAK_COUNT_HEATMAP_BUCKETS.map((b) => {
+      const m = streakMarginalMap.get(b.key)!;
+      return {
+        ...m,
+        highLoadRatePct: m.totalCount > 0 ? Math.round((m.highLoadCount / m.totalCount) * 100) : 0,
+      };
+    });
+    const deltaMarginals = SCORE_DELTA_HEATMAP_BUCKETS.map((b) => {
+      const m = deltaMarginalMap.get(b.key)!;
+      return {
+        ...m,
+        highLoadRatePct: m.totalCount > 0 ? Math.round((m.highLoadCount / m.totalCount) * 100) : 0,
+      };
+    });
+
+    const peakStreakMarginal =
+      streakMarginals
+        .filter((m) => m.highLoadCount > 0)
+        .sort((a, b) => b.highLoadRatePct - a.highLoadRatePct || b.highLoadCount - a.highLoadCount)[0] ??
+      null;
+    const peakDeltaMarginal =
+      deltaMarginals
+        .filter((m) => m.highLoadCount > 0)
+        .sort((a, b) => b.highLoadRatePct - a.highLoadRatePct || b.highLoadCount - a.highLoadCount)[0] ??
+      null;
+
+    const streakDeltaCorrelation = {
+      cellMap: correlationCellMap,
+      rows: STREAK_COUNT_HEATMAP_BUCKETS.map((sBucket) => ({
+        ...sBucket,
+        marginal: streakMarginals.find((m) => m.key === sBucket.key)!,
+        cells: SCORE_DELTA_HEATMAP_BUCKETS.map(
+          (dBucket) => correlationCellMap.get(`${sBucket.key}:${dBucket.key}`)!
+        ),
+      })),
+      deltaMarginals,
+      hotspotCell: hotspotCorrelationCell,
+      peakStreakMarginal,
+      peakDeltaMarginal,
+      totalTriggers: rangeOccurrences.length,
+      totalHighLoadCount: totalCorrHighLoadCount,
+      overallHighLoadRatePct:
+        rangeOccurrences.length > 0
+          ? Math.round((totalCorrHighLoadCount / rangeOccurrences.length) * 100)
+          : 0,
+    };
+
+    const eventStatsSummary = {
+      totalSamples: eventStats.reduce((sum, s) => sum + s.totalCount, 0),
+      totalStreakSteps: eventStats.reduce((sum, s) => sum + s.streakStepCount, 0),
+      totalTriggers: streakDurationOverall.count,
+      overallAvgDurationMs: streakDurationOverall.avgDurationMs,
+      peakDelta: eventStats.reduce((max, s) => Math.max(max, s.maxDelta), 0),
+    };
+
     return {
       points,
       totalTimelineCount: timeline.length,
       rangeOccurrences,
+      dateRangeOccurrenceCount: dateRangeOccurrences.length,
+      confidenceCounts,
+      streakDurationCounts,
+      streakDurationBreakdown,
+      streakDurationOverall,
+      streakDeltaCorrelation,
       timeLabelByIndex,
       corridors,
       eventStats,
+      eventStatsSummary,
       distinctEvents,
       topCorrelatedEvent,
       triggerPointCount: points.filter((p) => p.isTriggerPoint).length,
+      hourlyDensity,
+      maxHourlyCount,
+      activeHourCount,
+      peakHourBucket,
     };
   }, [
     energyTimelineCount,
@@ -1738,6 +2615,8 @@ export default function App() {
     trendAnalysisDateRange,
     trendAnalysisRangeTick,
     highBatteryImpactThreshold,
+    trendConfidenceFilter,
+    trendStreakDurationFilter,
   ]);
 
   useEffect(() => {
@@ -1776,6 +2655,19 @@ export default function App() {
   }, [trendEmailEnabled, trendEmailRecipient]);
 
   useEffect(() => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(
+          TREND_OCCURRENCES_STORAGE_KEY,
+          JSON.stringify(highUsageTrendOccurrences.slice(0, 20))
+        );
+      }
+    } catch {
+      // Ignore storage quota or sandbox restrictions
+    }
+  }, [highUsageTrendOccurrences]);
+
+  useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleStorageSync = (e: StorageEvent) => {
       if (e.key === HIGH_BATTERY_THRESHOLD_STORAGE_KEY && e.newValue !== null) {
@@ -1790,6 +2682,8 @@ export default function App() {
         setTrendAutoDismissSec(clampTrendAutoDismissSec(Number(e.newValue)));
       } else if (e.key === TREND_AUTO_DISMISS_ENABLED_STORAGE_KEY && e.newValue !== null) {
         setTrendAutoDismissEnabled(e.newValue !== 'false');
+      } else if (e.key === TREND_NOTIFICATION_DELAY_STORAGE_KEY && e.newValue !== null) {
+        setTrendNotificationDelaySec(clampTrendNotificationDelaySec(Number(e.newValue)));
       } else if (e.key === TREND_SOUND_ENABLED_STORAGE_KEY && e.newValue !== null) {
         setTrendSoundEnabled(e.newValue !== 'false');
       } else if (
@@ -1802,11 +2696,103 @@ export default function App() {
         setTrendEmailEnabled(e.newValue === 'true');
       } else if (e.key === TREND_EMAIL_RECIPIENT_STORAGE_KEY && e.newValue !== null) {
         setTrendEmailRecipient(e.newValue);
+      } else if (e.key === TREND_OCCURRENCES_STORAGE_KEY) {
+        setHighUsageTrendOccurrences(parsePersistedTrendOccurrences(e.newValue));
+      } else if (e.key === TREND_AUTO_REFRESH_ENABLED_STORAGE_KEY && e.newValue !== null) {
+        setTrendAutoRefreshEnabled(e.newValue !== 'false');
       }
     };
     window.addEventListener('storage', handleStorageSync);
     return () => window.removeEventListener('storage', handleStorageSync);
   }, []);
+
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(
+          TREND_AUTO_REFRESH_ENABLED_STORAGE_KEY,
+          String(trendAutoRefreshEnabled)
+        );
+      }
+    } catch {
+      // Ignore storage quota or sandbox restrictions
+    }
+  }, [trendAutoRefreshEnabled]);
+
+  useEffect(() => {
+    if (!trendCsvPreviewOpen || typeof window === 'undefined') return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTrendCsvPreviewOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [trendCsvPreviewOpen]);
+
+  useEffect(() => {
+    if (!trendCompareModalOpen || typeof window === 'undefined') return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTrendCompareModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [trendCompareModalOpen]);
+
+  useEffect(() => {
+    const validIds = new Set(highUsageTrendOccurrences.map((o) => o.id));
+    setTrendCompareIds((prev) => {
+      const nextA = prev[0] && validIds.has(prev[0]) ? prev[0] : null;
+      const nextB = prev[1] && validIds.has(prev[1]) && prev[1] !== nextA ? prev[1] : null;
+      if (nextA === prev[0] && nextB === prev[1]) return prev;
+      return [nextA, nextB];
+    });
+  }, [highUsageTrendOccurrences]);
+
+  const handleToggleCompareOccurrence = (occId: string) => {
+    setTrendCompareIds(([slotA, slotB]) => {
+      if (slotA === occId) return [null, slotB];
+      if (slotB === occId) return [slotA, null];
+      if (!slotA) return [occId, slotB];
+      if (!slotB) return [slotA, occId];
+      return [slotA, occId];
+    });
+  };
+
+  const handleSwapCompareOccurrences = () => {
+    setTrendCompareIds(([slotA, slotB]) => [slotB, slotA]);
+  };
+
+  const handleClearCompareOccurrences = () => {
+    setTrendCompareIds([null, null]);
+    setTrendCompareModalOpen(false);
+  };
+
+  const handleOpenCompareModal = (preferredPool: HighUsageTrendOccurrence[]) => {
+    const pool =
+      preferredPool.length >= 2 ? preferredPool : highUsageTrendOccurrences;
+    if (highUsageTrendOccurrences.length < 2) return;
+    const validMap = new Map(highUsageTrendOccurrences.map((o) => [o.id, o]));
+    let nextA = trendCompareIds[0] && validMap.has(trendCompareIds[0]) ? trendCompareIds[0] : null;
+    let nextB =
+      trendCompareIds[1] && validMap.has(trendCompareIds[1]) && trendCompareIds[1] !== nextA
+        ? trendCompareIds[1]
+        : null;
+    if (!nextA) {
+      const candidateA = pool.find((o) => o.id !== nextB) ?? highUsageTrendOccurrences.find((o) => o.id !== nextB);
+      nextA = candidateA ? candidateA.id : null;
+    }
+    if (!nextB) {
+      const candidateB = pool.find((o) => o.id !== nextA) ?? highUsageTrendOccurrences.find((o) => o.id !== nextA);
+      nextB = candidateB ? candidateB.id : null;
+    }
+    if (nextA && nextB && nextA !== nextB) {
+      setTrendCompareIds([nextA, nextB]);
+      setTrendCompareModalOpen(true);
+    }
+  };
 
   const playHighUsageTrendChime = (forcePlay = false, overrideTone?: TrendSoundTone) => {
     if (!forcePlay && (!highUsageTrendEnabledRef.current || !trendSoundEnabledRef.current)) return;
@@ -2005,16 +2991,81 @@ export default function App() {
 
     energyTrendWindowRef.current = resetBaseline;
     highUsageTrendAlertedStreakRef.current = 0;
+    lastTrendAlertTriggeredAtMsRef.current = 0;
+    lastTrendAlertStreakStartTsRef.current = null;
     setHighUsageTrendChartHistory(buildTrendWindowChartSeries(resetBaseline, minStreak, minDelta));
     setTrendAlertRemainingSec(null);
     setHighUsageTrendAlert(null);
     setHighUsageTrendOccurrences([]);
+    setEditingTrendNoteId(null);
+    setTrendNoteDraft('');
 
     const sess = activeSessionRef.current.sessionTag;
     const msgEn = `[Trend Alert History Reset] Cleared 5-min rolling streak counter at baseline ${baselineScore} without changing global thresholds (>=${minStreak}x, Min Δ>=+${minDelta.toFixed(2)} / High >=${highBatteryImpactThreshold}).`;
     const msgZh = `[趋势告警历史已重置] 已清空 5 分钟滑动窗口连升计数（当前基准 ${baselineScore}），全局阈值 (>=${minStreak}x, 最小增量>=+${minDelta.toFixed(2)} / 高能耗 >=${highBatteryImpactThreshold}) 保持不变。`;
     logDevEvent('BATTERY_IMPACT', sess, msgZh, msgEn, 'info');
     setLastSyncNote(isZhRef.current ? msgZh : msgEn);
+  };
+
+  const handleStartEditTrendNote = (occId: string, existingNote?: string) => {
+    setEditingTrendNoteId(occId);
+    setTrendNoteDraft(existingNote ?? '');
+  };
+
+  const handleCancelTrendNoteEdit = () => {
+    setEditingTrendNoteId(null);
+    setTrendNoteDraft('');
+  };
+
+  const handleSaveTrendOccurrenceNote = (occId: string) => {
+    const cleaned = trendNoteDraft.trim();
+    const updatedAt = Date.now();
+    setHighUsageTrendOccurrences((prev) =>
+      prev.map((occ) => {
+        if (occ.id !== occId) return occ;
+        if (!cleaned) {
+          const rest = { ...occ };
+          delete rest.note;
+          delete rest.noteUpdatedAtMs;
+          return rest;
+        }
+        return {
+          ...occ,
+          note: cleaned,
+          noteUpdatedAtMs: updatedAt,
+        };
+      })
+    );
+    setEditingTrendNoteId(null);
+    setTrendNoteDraft('');
+    setLastSyncNote(
+      cleaned
+        ? isZhRef.current
+          ? '已保存触发记录调查备注并持久化到本地状态。'
+          : 'Saved investigation note for trend occurrence.'
+        : isZhRef.current
+          ? '已清空该触发记录的备注。'
+          : 'Cleared investigation note from trend occurrence.'
+    );
+  };
+
+  const handleDeleteTrendOccurrenceNote = (occId: string) => {
+    setHighUsageTrendOccurrences((prev) =>
+      prev.map((occ) => {
+        if (occ.id !== occId) return occ;
+        const rest = { ...occ };
+        delete rest.note;
+        delete rest.noteUpdatedAtMs;
+        return rest;
+      })
+    );
+    if (editingTrendNoteId === occId) {
+      setEditingTrendNoteId(null);
+      setTrendNoteDraft('');
+    }
+    setLastSyncNote(
+      isZhRef.current ? '已删除触发记录备注。' : 'Removed investigation note.'
+    );
   };
 
   const handleCopyTrendOccurrenceHistory = async () => {
@@ -2029,7 +3080,7 @@ export default function App() {
       '=== Gemini-Eye · High Usage Trend Occurrence Snapshot ===',
       `Exported: ${formatFullTimestampMs(new Date())}`,
       `Filter: ${rangeLabel} (${filteredTrendOccurrences.length}/${highUsageTrendOccurrences.length} occurrences shown)`,
-      `Thresholds: Trend Alerts ${highUsageTrendEnabled ? 'ENABLED' : 'DISABLED'} | >=${trendConsecutiveThreshold}x in 5m (Min Delta >=+${trendMinDelta.toFixed(2)} pts) | High Battery Impact >=${highBatteryImpactThreshold} pts`,
+      `Thresholds: Trend Alerts ${highUsageTrendEnabled ? 'ENABLED' : 'DISABLED'} | >=${trendConsecutiveThreshold}x in 5m (Min Delta >=+${trendMinDelta.toFixed(2)} pts · Cooldown ${formatTrendCooldownLabel(trendNotificationDelaySec)}) | High Battery Impact >=${highBatteryImpactThreshold} pts`,
       `Active Banner: ${
         !highUsageTrendEnabled
           ? 'DISABLED (Global Switch Off)'
@@ -2045,7 +3096,8 @@ export default function App() {
             ? occ.scores.map((p) => `${p.score.toFixed(2)}@${p.time}`).join(' -> ')
             : `${occ.startScore} -> ${occ.curScore}`;
         const eventsSummary = occ.events.length > 0 ? occ.events.join(' -> ') : 'N/A';
-        return `${idx + 1}. [${occ.timeMs}] ${occ.consecutiveIncreases}x >= ${occ.thresholdAtTrigger}x | Conf ${occ.triggerConfidencePct}% (${occ.preceding30sEvents} ev/30s) | ${occ.startScore} -> ${occ.curScore} (+${occ.delta.toFixed(2)} pts) | ${occ.windowSec}s | ${occ.sessionTag}\n   Spike: ${spikePath}\n   Events: [${eventsSummary}]`;
+        const noteLine = occ.note ? `\n   Note: ${occ.note}` : '';
+        return `${idx + 1}. [${occ.timeMs}] ${occ.consecutiveIncreases}x >= ${occ.thresholdAtTrigger}x | Conf ${occ.triggerConfidencePct}% (${occ.preceding30sEvents} ev/30s) | ${occ.startScore} -> ${occ.curScore} (+${occ.delta.toFixed(2)} pts) | ${occ.windowSec}s | ${occ.sessionTag}\n   Spike: ${spikePath}\n   Events: [${eventsSummary}]${noteLine}`;
       }),
     ];
 
@@ -2089,17 +3141,7 @@ export default function App() {
     window.setTimeout(() => setTrendHistoryCopied(false), 1800);
   };
 
-  const handleExportTrendOccurrencesCsv = (
-    overrideList?: typeof highUsageTrendOccurrences
-  ) => {
-    const targetList =
-      overrideList && overrideList.length > 0
-        ? overrideList
-        : filteredTrendOccurrences.length > 0
-          ? filteredTrendOccurrences
-          : highUsageTrendOccurrences;
-    if (targetList.length === 0) return;
-
+  const buildTrendOccurrencesCsvPayload = (targetList: HighUsageTrendOccurrence[]) => {
     const escapeCsvCell = (value: string | number): string => {
       const str = String(value);
       if (/[",\n\r]/.test(str)) {
@@ -2120,13 +3162,17 @@ export default function App() {
       'end_score',
       'delta_score',
       'window_sec',
+      'streak_duration_ms',
+      'streak_duration',
       'was_high_battery_impact',
       'high_battery_threshold_at_trigger',
+      'Trigger Confidence',
       'trigger_confidence_pct',
       'preceding_30s_events',
       'preceding_30s_density_per_sec',
       'event_trail',
       'score_spike_path',
+      'investigation_note',
     ];
 
     const rows = targetList.map((occ) => {
@@ -2141,37 +3187,65 @@ export default function App() {
         triggeredAtIso,
         occ.timeMs,
         occ.sessionTag,
-        occ.consecutiveIncreases,
-        occ.thresholdAtTrigger,
+        String(occ.consecutiveIncreases),
+        String(occ.thresholdAtTrigger),
         trendMinDelta.toFixed(2),
         occ.startScore.toFixed(2),
         occ.curScore.toFixed(2),
         occ.delta.toFixed(2),
-        occ.windowSec,
+        String(occ.windowSec),
+        String(occ.streakDurationMs),
+        formatStreakDuration(occ.streakDurationMs),
         occ.wasHighBatteryImpact ? 'true' : 'false',
-        occ.highBatteryThresholdAtTrigger,
-        occ.triggerConfidencePct,
-        occ.preceding30sEvents,
+        String(occ.highBatteryThresholdAtTrigger),
+        `${occ.triggerConfidencePct}%`,
+        String(occ.triggerConfidencePct),
+        String(occ.preceding30sEvents),
         occ.preceding30sDensityPerSec.toFixed(2),
         eventTrail,
         spikePath,
-      ]
-        .map(escapeCsvCell)
-        .join(',');
+        occ.note ?? '',
+      ];
     });
 
-    const csvContent = `\uFEFF${[headers.join(','), ...rows].join('\n')}`;
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+    const csvRawText = [
+      headers.map(escapeCsvCell).join(','),
+      ...rows.map((row) => row.map(escapeCsvCell).join(',')),
+    ].join('\n');
+    const csvContent = `\uFEFF${csvRawText}`;
     const now = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     const fileStamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(
       now.getHours()
     )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 
+    return {
+      headers,
+      rows,
+      csvRawText,
+      csvContent,
+      filename: `high_usage_trend_occurrences_${fileStamp}.csv`,
+    };
+  };
+
+  const handleExportTrendOccurrencesCsv = (
+    overrideList?: typeof highUsageTrendOccurrences
+  ) => {
+    const targetList =
+      overrideList && overrideList.length > 0
+        ? overrideList
+        : filteredTrendOccurrences.length > 0
+          ? filteredTrendOccurrences
+          : highUsageTrendOccurrences;
+    if (targetList.length === 0) return;
+
+    const { csvContent, filename } = buildTrendOccurrencesCsvPayload(targetList);
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `high_usage_trend_occurrences_${fileStamp}.csv`);
+    link.setAttribute('download', filename);
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -2179,6 +3253,215 @@ export default function App() {
 
     setTrendCsvExported(true);
     window.setTimeout(() => setTrendCsvExported(false), 1800);
+  };
+
+  const syncTrendOccurrencesFromTimeline = (source: 'auto' | 'manual' = 'auto') => {
+    const timeline = fullEnergyTimelineRef.current;
+    const nowTs = Date.now();
+    setTrendAnalysisRangeTick((t) => t + 1);
+    setTrendLastAutoRefreshAtMs(nowTs);
+
+    if (!highUsageTrendEnabledRef.current || timeline.length < 2) {
+      return;
+    }
+
+    const minDelta = clampTrendMinDelta(trendMinDeltaRef.current);
+    const minStreak = clampTrendConsecutiveThreshold(trendConsecutiveThresholdRef.current);
+    const highThresholdAtSync = highBatteryImpactThresholdRef.current;
+
+    const samples = timeline.map((entry, idx) => {
+      const parsedTs = Date.parse(entry.timestampIso);
+      return {
+        ts: Number.isFinite(parsedTs) ? parsedTs : nowTs - (timeline.length - idx) * 1000,
+        score: Math.round(entry.rawScore * 100) / 100,
+        event: entry.event,
+        sessionTag: entry.sessionTag,
+      };
+    });
+
+    const detectedStreaks: Array<{
+      startIdx: number;
+      peakIdx: number;
+      consecutiveIncreases: number;
+    }> = [];
+
+    let runningStreak = 0;
+    let streakStartIdx = 0;
+    let activePeak: { startIdx: number; peakIdx: number; consecutiveIncreases: number } | null =
+      null;
+
+    for (let i = 1; i < samples.length; i++) {
+      const prev = samples[i - 1];
+      const cur = samples[i];
+      const isResetEvent = cur.event === 'RESET' || cur.event === 'STREAK_RESET';
+      const stepDelta = Math.round((cur.score - prev.score) * 100) / 100;
+
+      if (isResetEvent) {
+        if (activePeak) {
+          detectedStreaks.push(activePeak);
+          activePeak = null;
+        }
+        runningStreak = 0;
+        streakStartIdx = i;
+      } else if (stepDelta >= minDelta) {
+        if (runningStreak === 0) {
+          streakStartIdx = i - 1;
+        }
+        runningStreak += 1;
+        if (runningStreak >= minStreak) {
+          activePeak = {
+            startIdx: streakStartIdx,
+            peakIdx: i,
+            consecutiveIncreases: runningStreak,
+          };
+        }
+      } else if (cur.score !== prev.score) {
+        if (activePeak) {
+          detectedStreaks.push(activePeak);
+          activePeak = null;
+        }
+        runningStreak = 0;
+        streakStartIdx = i;
+      }
+    }
+
+    if (activePeak) {
+      detectedStreaks.push(activePeak);
+    }
+
+    if (detectedStreaks.length === 0) {
+      if (source === 'manual') {
+        setLastSyncNote(
+          isZhRef.current
+            ? '已从底层能耗时间线同步：当前无新增 High Usage Trend 触发。'
+            : 'Synced from timeline data: no new High Usage Trend occurrences detected.'
+        );
+      }
+      return;
+    }
+
+    let addedCount = 0;
+    let updatedCount = 0;
+
+    setHighUsageTrendOccurrences((prev) => {
+      const nextList = [...prev];
+
+      for (const candidate of detectedStreaks) {
+        const startSample = samples[candidate.startIdx];
+        const peakSample = samples[candidate.peakIdx];
+        const startTimeMs = formatFullTimestampMs(new Date(startSample.ts));
+        const peakTimeMs = formatFullTimestampMs(new Date(peakSample.ts));
+        const delta = Math.round((peakSample.score - startSample.score) * 100) / 100;
+        const windowSec = Math.max(1, Math.round((peakSample.ts - startSample.ts) / 1000));
+        const trailEvents = samples
+          .slice(candidate.startIdx, candidate.peakIdx + 1)
+          .map((s) => s.event);
+        const spikeScores = buildTrendSpikePoints(
+          samples.slice(Math.max(0, candidate.startIdx - 1), candidate.peakIdx + 1)
+        );
+        const confidence = computeTriggerConfidenceFromWindow(samples, peakSample.ts);
+        const streakDurationMs = Math.max(0, peakSample.ts - startSample.ts);
+        const wasHighBatteryImpact = peakSample.score >= highThresholdAtSync;
+
+        const matchIdx = nextList.findIndex(
+          (occ) =>
+            Math.abs(occ.triggeredAtMs - peakSample.ts) <= 2_500 ||
+            (occ.streakStartTimeMs && occ.streakStartTimeMs === startTimeMs)
+        );
+
+        if (matchIdx >= 0) {
+          const existing = nextList[matchIdx];
+          if (candidate.consecutiveIncreases > existing.consecutiveIncreases) {
+            nextList[matchIdx] = {
+              ...existing,
+              consecutiveIncreases: candidate.consecutiveIncreases,
+              curScore: peakSample.score,
+              delta,
+              windowSec,
+              timeMs: peakTimeMs,
+              events: trailEvents,
+              scores: spikeScores,
+              triggeredAtMs: peakSample.ts,
+              wasHighBatteryImpact: existing.wasHighBatteryImpact || wasHighBatteryImpact,
+              triggerConfidencePct: confidence.confidencePct,
+              preceding30sEvents: confidence.eventCount30s,
+              preceding30sDensityPerSec: confidence.densityPerSec,
+              streakDurationMs,
+            };
+            updatedCount += 1;
+          }
+        } else {
+          nextList.push({
+            id: `trend-sync-${peakSample.ts}-${candidate.peakIdx}`,
+            consecutiveIncreases: candidate.consecutiveIncreases,
+            thresholdAtTrigger: minStreak,
+            startScore: startSample.score,
+            curScore: peakSample.score,
+            delta,
+            windowSec,
+            timeMs: peakTimeMs,
+            sessionTag: peakSample.sessionTag,
+            events: trailEvents,
+            scores: spikeScores,
+            triggeredAtMs: peakSample.ts,
+            wasHighBatteryImpact,
+            highBatteryThresholdAtTrigger: highThresholdAtSync,
+            triggerConfidencePct: confidence.confidencePct,
+            preceding30sEvents: confidence.eventCount30s,
+            preceding30sDensityPerSec: confidence.densityPerSec,
+            streakDurationMs,
+            streakStartTimeMs: startTimeMs,
+          });
+          addedCount += 1;
+        }
+      }
+
+      if (addedCount === 0 && updatedCount === 0) {
+        return prev;
+      }
+
+      return nextList.sort((a, b) => b.triggeredAtMs - a.triggeredAtMs).slice(0, 20);
+    });
+
+    if (source === 'manual') {
+      setLastSyncNote(
+        isZhRef.current
+          ? `已同步底层时间线数据 (${timeline.length} 采样点)。`
+          : `Synced occurrence list from timeline (${timeline.length} samples).`
+      );
+    }
+  };
+
+  const syncTrendOccurrencesRef = useRef(syncTrendOccurrencesFromTimeline);
+  syncTrendOccurrencesRef.current = syncTrendOccurrencesFromTimeline;
+
+  useEffect(() => {
+    if (activeView !== 'trend_analysis' || !trendAutoRefreshEnabled) return;
+    const id = window.setInterval(() => {
+      syncTrendOccurrencesRef.current('auto');
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [activeView, trendAutoRefreshEnabled]);
+
+  const handleCopyRawTrendCsv = async (csvRawText: string) => {
+    try {
+      await navigator.clipboard.writeText(csvRawText);
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = csvRawText;
+        ta.setAttribute('readonly', '');
+        ta.className = 'fixed -left-[9999px] top-0 opacity-0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      } catch {
+        // Ignore clipboard fallback errors in restricted environments
+      }
+    }
+    setTrendCsvPreviewCopied(true);
+    window.setTimeout(() => setTrendCsvPreviewCopied(false), 1800);
   };
 
   const handleCopyTrendConfiguration = async () => {
@@ -2192,6 +3475,7 @@ export default function App() {
           enabled: trendAutoDismissEnabled,
           timeoutSeconds: clampTrendAutoDismissSec(trendAutoDismissSec),
         },
+        notificationDelaySeconds: clampTrendNotificationDelaySec(trendNotificationDelaySec),
         soundEnabled: trendSoundEnabled,
         soundTone: trendSoundTone,
         emailNotifications: {
@@ -2283,32 +3567,57 @@ export default function App() {
     }
 
     const startSample = updated[streakStartIdx];
-    const delta = Math.round((curScore - startSample.score) * 100) / 100;
-    const windowSec = Math.max(1, Math.round((nowTs - startSample.ts) / 1000));
-    const timeMs = formatFullTimestampMs(new Date(nowTs));
-    const sess = activeSessionRef.current.sessionTag;
-    const trailEvents = updated.slice(streakStartIdx).map((s) => s.event);
-    const spikeSlice = updated.slice(Math.max(0, streakStartIdx - 1));
-    const spikeScores = buildTrendSpikePoints(spikeSlice);
-
-    setHighUsageTrendAlert({
-      consecutiveIncreases,
-      startScore: startSample.score,
-      curScore,
-      delta,
-      windowSec,
-      timeMs,
-      sessionTag: sess,
-      events: trailEvents,
-      scores: spikeScores,
-      triggeredAtMs: nowTs,
-    });
+    const cooldownMs = clampTrendNotificationDelaySec(trendNotificationDelaySecRef.current) * 1000;
+    const isSameStreakInCooldown =
+      cooldownMs > 0 &&
+      lastTrendAlertStreakStartTsRef.current === startSample.ts &&
+      nowTs - lastTrendAlertTriggeredAtMsRef.current < cooldownMs;
 
     if (consecutiveIncreases > highUsageTrendAlertedStreakRef.current) {
       highUsageTrendAlertedStreakRef.current = consecutiveIncreases;
+
+      if (isSameStreakInCooldown) {
+        const remainingCooldownSec = Math.max(
+          1,
+          Math.ceil((cooldownMs - (nowTs - lastTrendAlertTriggeredAtMsRef.current)) / 1000)
+        );
+        const sess = activeSessionRef.current.sessionTag;
+        const suppressedEn = `[Notification Delay Cooldown] Suppressed duplicate High Usage Trend alert for ongoing streak (${consecutiveIncreases}x, ${remainingCooldownSec}s cooldown remaining).`;
+        const suppressedZh = `[通知冷却延迟] 同一连升趋势已处于冷却期，抑制重复告警 (${consecutiveIncreases}x · 剩余 ${remainingCooldownSec}s)。`;
+        logDevEvent('BATTERY_IMPACT', sess, suppressedZh, suppressedEn, 'info');
+        setLastSyncNote(isZhRef.current ? suppressedZh : suppressedEn);
+        return;
+      }
+
+      lastTrendAlertTriggeredAtMsRef.current = nowTs;
+      lastTrendAlertStreakStartTsRef.current = startSample.ts;
+
+      const delta = Math.round((curScore - startSample.score) * 100) / 100;
+      const windowSec = Math.max(1, Math.round((nowTs - startSample.ts) / 1000));
+      const timeMs = formatFullTimestampMs(new Date(nowTs));
+      const sess = activeSessionRef.current.sessionTag;
+      const trailEvents = updated.slice(streakStartIdx).map((s) => s.event);
+      const spikeSlice = updated.slice(Math.max(0, streakStartIdx - 1));
+      const spikeScores = buildTrendSpikePoints(spikeSlice);
+
+      setHighUsageTrendAlert({
+        consecutiveIncreases,
+        startScore: startSample.score,
+        curScore,
+        delta,
+        windowSec,
+        timeMs,
+        sessionTag: sess,
+        events: trailEvents,
+        scores: spikeScores,
+        triggeredAtMs: nowTs,
+      });
+
       const highThresholdAtTrigger = highBatteryImpactThresholdRef.current;
       const wasHighBatteryImpact = curScore >= highThresholdAtTrigger;
       const confidence = computeTriggerConfidenceFromWindow(updated, nowTs);
+      const streakDurationMs = Math.max(0, nowTs - startSample.ts);
+      const streakStartTimeMs = formatFullTimestampMs(new Date(startSample.ts));
       setHighUsageTrendOccurrences((prev) => [
         {
           id: `trend-${nowTs}-${Math.random().toString(36).slice(2, 7)}`,
@@ -2328,6 +3637,8 @@ export default function App() {
           triggerConfidencePct: confidence.confidencePct,
           preceding30sEvents: confidence.eventCount30s,
           preceding30sDensityPerSec: confidence.densityPerSec,
+          streakDurationMs,
+          streakStartTimeMs,
         },
         ...prev,
       ].slice(0, 20));
@@ -4774,6 +6085,89 @@ export default function App() {
                             <div className={`space-y-1.5 pt-1.5 border-t border-slate-200/50 dark:border-zinc-700/60 transition-opacity ${highUsageTrendEnabled ? '' : 'opacity-50'}`}>
                               <div className="flex items-center justify-between gap-2 text-[11px]">
                                 <span className="font-medium inline-flex items-center gap-1">
+                                  <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                                  <span>
+                                    {isZh
+                                      ? '通知冷却延迟 · Notification Delay'
+                                      : 'Notification Delay (Cooldown)'}
+                                  </span>
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={`font-mono text-[10px] font-semibold tabular-nums ${
+                                      highUsageTrendEnabled && trendNotificationDelaySec > 0
+                                        ? 'text-indigo-500'
+                                        : 'opacity-60'
+                                    }`}
+                                  >
+                                    {formatTrendCooldownLabel(trendNotificationDelaySec)}
+                                  </span>
+                                  {trendNotificationDelaySec !== DEFAULT_TREND_NOTIFICATION_DELAY_SEC && (
+                                    <button
+                                      type="button"
+                                      disabled={!highUsageTrendEnabled}
+                                      onClick={() =>
+                                        setTrendNotificationDelaySec(DEFAULT_TREND_NOTIFICATION_DELAY_SEC)
+                                      }
+                                      className={`px-1.5 py-0.5 rounded text-[9px] font-mono border shrink-0 ${
+                                        highUsageTrendEnabled ? 'cursor-pointer' : 'cursor-not-allowed'
+                                      } ${
+                                        simDarkTheme
+                                          ? 'border-zinc-700 bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                                          : 'border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200'
+                                      }`}
+                                    >
+                                      {isZh ? '重置' : 'Reset'}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <label
+                                  htmlFor="trend-notification-delay-select"
+                                  className="text-[10px] font-mono opacity-80 shrink-0"
+                                >
+                                  {isZh ? '同一趋势冷却时长' : 'Cooldown Period'}
+                                </label>
+                                <select
+                                  id="trend-notification-delay-select"
+                                  disabled={!highUsageTrendEnabled}
+                                  value={trendNotificationDelaySec}
+                                  onChange={(e) =>
+                                    setTrendNotificationDelaySec(
+                                      clampTrendNotificationDelaySec(Number(e.target.value))
+                                    )
+                                  }
+                                  aria-label={
+                                    isZh
+                                      ? 'High Usage Trend 通知冷却延迟'
+                                      : 'High Usage Trend Notification Delay Cooldown'
+                                  }
+                                  className={`flex-1 max-w-[210px] rounded border px-2 py-1 text-[10px] font-mono focus:outline-none ${
+                                    highUsageTrendEnabled ? 'cursor-pointer' : 'cursor-not-allowed'
+                                  } ${
+                                    simDarkTheme
+                                      ? 'border-zinc-700 bg-zinc-900/90 text-zinc-100 focus:border-indigo-500'
+                                      : 'border-slate-200 bg-white text-slate-800 focus:border-indigo-500'
+                                  }`}
+                                >
+                                  {TREND_NOTIFICATION_DELAY_OPTIONS.map((opt) => (
+                                    <option key={opt.sec} value={opt.sec}>
+                                      {isZh ? opt.labelZh : opt.labelEn}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="text-[9.5px] opacity-65 font-mono">
+                                {isZh
+                                  ? '防止同一连升趋势在冷却窗口内重复触发告警/提示音/邮件 · 已保存至 localStorage'
+                                  : 'Prevents duplicate alerts, chimes & emails for the same streak within cooldown · Saved to localStorage'}
+                              </div>
+                            </div>
+
+                            <div className={`space-y-1.5 pt-1.5 border-t border-slate-200/50 dark:border-zinc-700/60 transition-opacity ${highUsageTrendEnabled ? '' : 'opacity-50'}`}>
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="font-medium inline-flex items-center gap-1">
                                   {trendSoundEnabled && highUsageTrendEnabled ? (
                                     <Volume2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                                   ) : (
@@ -5689,7 +7083,7 @@ export default function App() {
                           </div>
 
                           {trendOccurrencesExpanded && (
-                            <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
                               {filteredTrendOccurrences.length === 0 ? (
                                 <div className="rounded-lg border border-slate-800 bg-slate-950/75 px-3 py-2 text-[10px] font-mono text-slate-400 flex flex-wrap items-center justify-between gap-2">
                                   <span>
@@ -5711,82 +7105,191 @@ export default function App() {
                                     Boolean(highUsageTrendAlert) &&
                                     occ.triggeredAtMs === highUsageTrendAlert?.triggeredAtMs &&
                                     occ.id === highUsageTrendOccurrences[0]?.id;
+                                  const confidenceBorderClass =
+                                    occ.triggerConfidencePct >= 80
+                                      ? 'border-emerald-500/70 border-l-2 border-l-emerald-400'
+                                      : occ.triggerConfidencePct >= 55
+                                        ? 'border-yellow-500/70 border-l-2 border-l-yellow-400'
+                                        : 'border-red-500/70 border-l-2 border-l-red-400';
+                                  const isEditingNote = editingTrendNoteId === occ.id;
                                   return (
                                     <div
                                       key={occ.id}
-                                      className={`rounded-lg border px-2.5 py-1.5 font-mono text-[10px] flex flex-wrap items-center justify-between gap-2 ${
+                                      className={`rounded-lg border px-2.5 py-1.5 font-mono text-[10px] space-y-1.5 ${confidenceBorderClass} ${
                                         isCurrentLatest
-                                          ? 'border-rose-400/45 bg-rose-950/60 text-rose-100'
-                                          : 'border-slate-800 bg-slate-950/75 text-slate-300'
+                                          ? 'bg-rose-950/60 text-rose-100'
+                                          : 'bg-slate-950/75 text-slate-300'
                                       }`}
                                     >
-                                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                                        <span className="text-slate-400 tabular-nums shrink-0">
-                                          {occ.timeMs}
-                                        </span>
-                                        <span
-                                          className={`px-1.5 py-0.2 rounded border font-semibold shrink-0 ${
-                                            isCurrentLatest
-                                              ? 'bg-rose-500/25 border-rose-400/50 text-rose-200'
-                                              : 'bg-slate-800 border-slate-700 text-rose-300'
-                                          }`}
-                                        >
-                                          {occ.consecutiveIncreases}x &gt;= {occ.thresholdAtTrigger}x
-                                        </span>
-                                        <span className="text-amber-300 tabular-nums shrink-0">
-                                          {occ.startScore} -&gt; {occ.curScore} (+{occ.delta.toFixed(2)})
-                                        </span>
-                                        <span
-                                          title={
-                                            isZh
-                                              ? `触发置信度 (Trigger Confidence): 基于告警前 30s 窗口内 ${occ.preceding30sEvents} 次事件 (${occ.preceding30sDensityPerSec.toFixed(2)}/s) 计算的真阳性概率`
-                                              : `Trigger Confidence: ${occ.triggerConfidencePct}% true-positive probability (${occ.preceding30sEvents} events in preceding 30s · ${occ.preceding30sDensityPerSec.toFixed(2)}/s)`
-                                          }
-                                          className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-semibold tabular-nums shrink-0 ${
-                                            occ.triggerConfidencePct >= 80
-                                              ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
-                                              : occ.triggerConfidencePct >= 55
-                                                ? 'bg-sky-500/20 border-sky-400/45 text-sky-200'
-                                                : 'bg-slate-800 border-slate-700 text-slate-300'
-                                          }`}
-                                        >
-                                          <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
-                                          <span>
-                                            {isZh
-                                              ? `置信度 ${occ.triggerConfidencePct}%`
-                                              : `Conf ${occ.triggerConfidencePct}%`}
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                          <span className="text-slate-400 tabular-nums shrink-0">
+                                            {occ.timeMs}
                                           </span>
-                                        </span>
-                                        <span className="text-slate-400 shrink-0">
-                                          {occ.windowSec}s · {occ.sessionTag}
-                                        </span>
-                                        {occ.events.length > 0 && (
-                                          <span className="text-slate-500 truncate max-w-[220px]">
-                                            [{occ.events[occ.events.length - 1]}]
+                                          <span
+                                            className={`px-1.5 py-0.2 rounded border font-semibold shrink-0 ${
+                                              isCurrentLatest
+                                                ? 'bg-rose-500/25 border-rose-400/50 text-rose-200'
+                                                : 'bg-slate-800 border-slate-700 text-rose-300'
+                                            }`}
+                                          >
+                                            {occ.consecutiveIncreases}x &gt;= {occ.thresholdAtTrigger}x
                                           </span>
-                                        )}
+                                          <span className="text-amber-300 tabular-nums shrink-0">
+                                            {occ.startScore} -&gt; {occ.curScore} (+{occ.delta.toFixed(2)})
+                                          </span>
+                                          <span
+                                            title={
+                                              isZh
+                                                ? `触发置信度 (Trigger Confidence): 基于告警前 30s 窗口内 ${occ.preceding30sEvents} 次事件 (${occ.preceding30sDensityPerSec.toFixed(2)}/s) 计算的真阳性概率`
+                                                : `Trigger Confidence: ${occ.triggerConfidencePct}% true-positive probability (${occ.preceding30sEvents} events in preceding 30s · ${occ.preceding30sDensityPerSec.toFixed(2)}/s)`
+                                            }
+                                            className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-semibold tabular-nums shrink-0 ${
+                                              occ.triggerConfidencePct >= 80
+                                                ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                                                : occ.triggerConfidencePct >= 55
+                                                  ? 'bg-yellow-500/20 border-yellow-400/45 text-yellow-200'
+                                                  : 'bg-red-500/20 border-red-400/45 text-red-200'
+                                            }`}
+                                          >
+                                            <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                                            <span>
+                                              {isZh
+                                                ? `置信度 ${occ.triggerConfidencePct}%`
+                                                : `Conf ${occ.triggerConfidencePct}%`}
+                                            </span>
+                                          </span>
+                                          <span className="text-slate-400 shrink-0">
+                                            {occ.windowSec}s · {occ.sessionTag}
+                                          </span>
+                                          {occ.events.length > 0 && (
+                                            <span className="text-slate-500 truncate max-w-[220px]">
+                                              [{occ.events[occ.events.length - 1]}]
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex items-center gap-2 shrink-0">
+                                          {occ.scores.length > 0 && (
+                                            <TrendScoreSparkline
+                                              points={occ.scores}
+                                              compact
+                                              active={isCurrentLatest}
+                                              isZh={isZh}
+                                            />
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              isEditingNote
+                                                ? handleCancelTrendNoteEdit()
+                                                : handleStartEditTrendNote(occ.id, occ.note)
+                                            }
+                                            title={
+                                              occ.note
+                                                ? isZh ? '编辑调查备注' : 'Edit investigation note'
+                                                : isZh ? '添加调查备注' : 'Add investigation note'
+                                            }
+                                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9px] transition-colors cursor-pointer ${
+                                              occ.note
+                                                ? 'bg-amber-500/15 border-amber-400/40 text-amber-200 hover:bg-amber-500/25'
+                                                : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                                            }`}
+                                          >
+                                            <Pencil className="w-2.5 h-2.5 shrink-0" />
+                                            <span>
+                                              {occ.note
+                                                ? isZh ? '改备注' : 'Edit Note'
+                                                : isZh ? '加备注' : 'Note'}
+                                            </span>
+                                          </button>
+                                          <span
+                                            className={`text-[9px] px-1.5 py-0.5 rounded shrink-0 ${
+                                              isCurrentLatest
+                                                ? 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
+                                                : 'bg-slate-900 text-slate-400 border border-slate-800'
+                                            }`}
+                                          >
+                                            {isCurrentLatest
+                                              ? isZh ? '当前激活' : 'ACTIVE'
+                                              : isZh ? '历史记录' : 'HISTORY'}
+                                          </span>
+                                        </div>
                                       </div>
-                                      <div className="flex items-center gap-2 shrink-0">
-                                        {occ.scores.length > 0 && (
-                                          <TrendScoreSparkline
-                                            points={occ.scores}
-                                            compact
-                                            active={isCurrentLatest}
-                                            isZh={isZh}
+
+                                      {isEditingNote ? (
+                                        <div className="pt-1 border-t border-slate-800/80 space-y-1.5">
+                                          <textarea
+                                            rows={2}
+                                            maxLength={400}
+                                            autoFocus
+                                            value={trendNoteDraft}
+                                            onChange={(e) => setTrendNoteDraft(e.target.value)}
+                                            onKeyDown={(e) => {
+                                              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                                e.preventDefault();
+                                                handleSaveTrendOccurrenceNote(occ.id);
+                                              } else if (e.key === 'Escape') {
+                                                e.preventDefault();
+                                                handleCancelTrendNoteEdit();
+                                              }
+                                            }}
+                                            placeholder={
+                                              isZh
+                                                ? '记录根因排查结论、设备状态或后续跟进备注...'
+                                                : 'Document root cause, device context, or follow-up findings...'
+                                            }
+                                            className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-sans text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
                                           />
-                                        )}
-                                        <span
-                                          className={`text-[9px] px-1.5 py-0.5 rounded shrink-0 ${
-                                            isCurrentLatest
-                                              ? 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
-                                              : 'bg-slate-900 text-slate-400 border border-slate-800'
-                                          }`}
-                                        >
-                                          {isCurrentLatest
-                                            ? isZh ? '当前激活' : 'ACTIVE'
-                                            : isZh ? '历史记录' : 'HISTORY'}
-                                        </span>
-                                      </div>
+                                          <div className="flex flex-wrap items-center justify-between gap-2 text-[9.5px]">
+                                            <span className="text-slate-500 tabular-nums">
+                                              {trendNoteDraft.length}/400 ·{' '}
+                                              {isZh ? 'Ctrl+Enter 保存' : 'Ctrl+Enter to save'}
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                              {occ.note && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleDeleteTrendOccurrenceNote(occ.id)}
+                                                  className="px-2 py-0.5 rounded border border-red-500/40 bg-red-950/50 hover:bg-red-900/60 text-red-200 cursor-pointer"
+                                                >
+                                                  {isZh ? '删除' : 'Delete'}
+                                                </button>
+                                              )}
+                                              <button
+                                                type="button"
+                                                onClick={handleCancelTrendNoteEdit}
+                                                className="px-2 py-0.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 cursor-pointer"
+                                              >
+                                                {isZh ? '取消' : 'Cancel'}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => handleSaveTrendOccurrenceNote(occ.id)}
+                                                className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold cursor-pointer"
+                                              >
+                                                {isZh ? '保存备注' : 'Save'}
+                                              </button>
+                                            </div>
+                                          </div>
+                                        </div>
+                                      ) : occ.note ? (
+                                        <div className="flex items-start justify-between gap-2 rounded bg-slate-900/75 border border-slate-800 px-2 py-1 text-[10px] font-sans text-slate-200">
+                                          <div className="flex items-start gap-1.5 min-w-0">
+                                            <StickyNote className="w-3 h-3 text-amber-400 shrink-0 mt-0.5" />
+                                            <span className="whitespace-pre-wrap break-words">
+                                              {occ.note}
+                                            </span>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteTrendOccurrenceNote(occ.id)}
+                                            aria-label={isZh ? '删除备注' : 'Delete note'}
+                                            className="text-slate-500 hover:text-red-300 shrink-0 cursor-pointer"
+                                          >
+                                            <X className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      ) : null}
                                     </div>
                                   );
                                 })
@@ -6014,6 +7517,8 @@ export default function App() {
                             )
                           );
                           highUsageTrendAlertedStreakRef.current = 0;
+                          lastTrendAlertTriggeredAtMsRef.current = 0;
+                          lastTrendAlertStreakStartTsRef.current = null;
                           setEnergySurgeAlert(null);
                           setHighUsageTrendAlert(null);
                           setHighUsageTrendOccurrences([]);
@@ -6585,13 +8090,39 @@ export default function App() {
                                           }
                                           const pt = payload as TrendWindowChartPoint | undefined;
                                           const isAlert = Boolean(pt?.alertTriggered);
+                                          if (isAlert) {
+                                            return (
+                                              <g
+                                                key={`trend-alert-dot-${index ?? cx}`}
+                                                className="animate-trend-raw-entrance"
+                                              >
+                                                <circle
+                                                  cx={cx}
+                                                  cy={cy}
+                                                  r={7.5}
+                                                  fill="none"
+                                                  stroke="#fb7185"
+                                                  strokeWidth={1.5}
+                                                  className="animate-trend-marker-beacon"
+                                                />
+                                                <circle
+                                                  cx={cx}
+                                                  cy={cy}
+                                                  r={4.5}
+                                                  fill="#f43f5e"
+                                                  stroke="#0f172a"
+                                                  strokeWidth={1.5}
+                                                />
+                                              </g>
+                                            );
+                                          }
                                           return (
                                             <circle
                                               key={`trend-dot-${index ?? cx}`}
                                               cx={cx}
                                               cy={cy}
-                                              r={isAlert ? 4.5 : 3}
-                                              fill={isAlert ? '#f43f5e' : '#fb7185'}
+                                              r={3}
+                                              fill="#fb7185"
                                               stroke="#0f172a"
                                               strokeWidth={1.5}
                                             />
@@ -6935,6 +8466,12 @@ export default function App() {
                           ? '告警已全局关闭'
                           : 'ALERTS DISABLED'}
                     </span>
+                    {trendLastAutoRefreshAtMs && (
+                      <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                        {isZh ? '同步于 ' : 'Synced '}
+                        {formatFullTimestampMs(new Date(trendLastAutoRefreshAtMs))}
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-slate-500">
                     {isZh
@@ -6944,6 +8481,53 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 overflow-hidden">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={trendAutoRefreshEnabled}
+                      onClick={() => {
+                        const next = !trendAutoRefreshEnabled;
+                        setTrendAutoRefreshEnabled(next);
+                        if (next) {
+                          syncTrendOccurrencesFromTimeline('manual');
+                        }
+                      }}
+                      title={
+                        isZh
+                          ? '开启后在 Trend Analysis 视图激活期间每 60 秒自动从底层时间线刷新触发列表'
+                          : 'Periodically update occurrences from timeline data every 60s while Trend Analysis is active'
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                        trendAutoRefreshEnabled
+                          ? 'bg-teal-50 text-teal-800 hover:bg-teal-100'
+                          : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          trendAutoRefreshEnabled ? 'text-teal-600' : 'text-slate-400'
+                        }`}
+                      />
+                      <span>
+                        {isZh
+                          ? `自动刷新 60s: ${trendAutoRefreshEnabled ? '开' : '关'}`
+                          : `Auto-refresh (60s): ${trendAutoRefreshEnabled ? 'ON' : 'OFF'}`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => syncTrendOccurrencesFromTimeline('manual')}
+                      title={
+                        isZh
+                          ? '立即从底层能耗时间线同步触发列表'
+                          : 'Refresh occurrence list from timeline data now'
+                      }
+                      className="px-2 py-1.5 border-l border-slate-200 bg-white hover:bg-slate-100 text-slate-600 hover:text-slate-900 text-xs font-mono transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {isZh ? '刷新' : 'Sync'}
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={handleSimulateHighUsageTrend}
@@ -7032,8 +8616,15 @@ export default function App() {
                 </div>
 
                 <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm">
-                  <div className="text-[11px] font-medium text-slate-500">
-                    {isZh ? '当前检测规则阈值' : 'Active Detection Rules'}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-500">
+                      {isZh ? '当前检测规则阈值' : 'Active Detection Rules'}
+                    </span>
+                    <span className="text-[10px] font-mono text-indigo-600 font-semibold tabular-nums">
+                      {isZh
+                        ? `冷却 ${formatTrendCooldownLabel(trendNotificationDelaySec)}`
+                        : `Delay ${formatTrendCooldownLabel(trendNotificationDelaySec)}`}
+                    </span>
                   </div>
                   <div className="mt-1 flex items-baseline justify-between gap-2">
                     <span className="text-sm font-bold font-mono text-slate-900 tabular-nums">
@@ -7045,6 +8636,253 @@ export default function App() {
                   </div>
                 </div>
               </div>
+
+              {/* Confidence Level & Streak Duration Filter Bar */}
+              {(() => {
+                const allConfSelected =
+                  trendConfidenceFilter.high &&
+                  trendConfidenceFilter.medium &&
+                  trendConfidenceFilter.low;
+                const allDurationSelected =
+                  trendStreakDurationFilter.short &&
+                  trendStreakDurationFilter.medium &&
+                  trendStreakDurationFilter.long;
+                const toggleConfidenceLevel = (level: 'high' | 'medium' | 'low') => {
+                  setTrendConfidenceFilter((prev) => ({
+                    ...prev,
+                    [level]: !prev[level],
+                  }));
+                  setSelectedTrendTriggerId(null);
+                };
+                const toggleStreakDurationTier = (tier: 'short' | 'medium' | 'long') => {
+                  setTrendStreakDurationFilter((prev) => ({
+                    ...prev,
+                    [tier]: !prev[tier],
+                  }));
+                  setSelectedTrendTriggerId(null);
+                };
+                return (
+                  <div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 shadow-sm space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <ShieldCheck className="w-4 h-4 text-slate-700 shrink-0" />
+                        <span className="font-semibold text-slate-900">
+                          {isZh ? '置信度筛选 (Confidence Level)' : 'Confidence Level Filter'}
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-500 hidden sm:inline">
+                          {isZh
+                            ? '快速切换高 / 中 / 低置信度趋势触发的可见性'
+                            : 'Toggle High / Medium / Low confidence trend visibility'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTrendConfidenceFilter({ high: true, medium: true, low: true });
+                            setSelectedTrendTriggerId(null);
+                          }}
+                          aria-pressed={allConfSelected}
+                          className={`px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            allConfSelected
+                              ? 'bg-slate-900 border-slate-900 text-white'
+                              : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                          }`}
+                        >
+                          {isZh ? '全部' : 'All'} ({trendAnalysisModel.dateRangeOccurrenceCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleConfidenceLevel('high')}
+                          aria-pressed={trendConfidenceFilter.high}
+                          title={
+                            isZh
+                              ? '切换显示高置信度触发 (>=80%)'
+                              : 'Toggle High Confidence triggers (>=80%)'
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                            trendConfidenceFilter.high
+                              ? 'bg-emerald-50 border-emerald-400 text-emerald-800 hover:bg-emerald-100'
+                              : 'bg-slate-50 border-slate-200 text-slate-400 line-through hover:text-slate-600'
+                          }`}
+                        >
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              trendConfidenceFilter.high ? 'bg-emerald-500' : 'bg-slate-300'
+                            }`}
+                          />
+                          <span>
+                            {isZh ? '高 >=80%' : 'High >=80%'} (
+                            {trendAnalysisModel.confidenceCounts.high})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleConfidenceLevel('medium')}
+                          aria-pressed={trendConfidenceFilter.medium}
+                          title={
+                            isZh
+                              ? '切换显示中等置信度触发 (55-79%)'
+                              : 'Toggle Medium Confidence triggers (55-79%)'
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                            trendConfidenceFilter.medium
+                              ? 'bg-yellow-50 border-yellow-400 text-yellow-800 hover:bg-yellow-100'
+                              : 'bg-slate-50 border-slate-200 text-slate-400 line-through hover:text-slate-600'
+                          }`}
+                        >
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              trendConfidenceFilter.medium ? 'bg-yellow-400' : 'bg-slate-300'
+                            }`}
+                          />
+                          <span>
+                            {isZh ? '中 55-79%' : 'Medium 55-79%'} (
+                            {trendAnalysisModel.confidenceCounts.medium})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleConfidenceLevel('low')}
+                          aria-pressed={trendConfidenceFilter.low}
+                          title={
+                            isZh
+                              ? '切换显示低置信度触发 (<55%)'
+                              : 'Toggle Low Confidence triggers (<55%)'
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                            trendConfidenceFilter.low
+                              ? 'bg-red-50 border-red-400 text-red-800 hover:bg-red-100'
+                              : 'bg-slate-50 border-slate-200 text-slate-400 line-through hover:text-slate-600'
+                          }`}
+                        >
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              trendConfidenceFilter.low ? 'bg-red-500' : 'bg-slate-300'
+                            }`}
+                          />
+                          <span>
+                            {isZh ? '低 <55%' : 'Low <55%'} (
+                            {trendAnalysisModel.confidenceCounts.low})
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <Clock className="w-4 h-4 text-indigo-600 shrink-0" />
+                        <span className="font-semibold text-slate-900">
+                          {isZh ? '连升持续时长筛选 (Streak Duration)' : 'Streak Duration Filter'}
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-500 hidden sm:inline">
+                          {isZh
+                            ? '按 streakDurationMs 区分瞬时突增 (<10s) 与持续升温 (>=60s)'
+                            : 'Focus on transient (<10s) vs. sustained (>=60s) trends'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTrendStreakDurationFilter({
+                              short: true,
+                              medium: true,
+                              long: true,
+                            });
+                            setSelectedTrendTriggerId(null);
+                          }}
+                          aria-pressed={allDurationSelected}
+                          className={`px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                            allDurationSelected
+                              ? 'bg-slate-900 border-slate-900 text-white'
+                              : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                          }`}
+                        >
+                          {isZh ? '全部' : 'All'} ({trendAnalysisModel.dateRangeOccurrenceCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleStreakDurationTier('short')}
+                          aria-pressed={trendStreakDurationFilter.short}
+                          title={
+                            isZh
+                              ? '切换显示瞬时短连升 (<10s, streakDurationMs < 10,000)'
+                              : 'Toggle Short / transient streaks (<10s)'
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                            trendStreakDurationFilter.short
+                              ? 'bg-sky-50 border-sky-400 text-sky-800 hover:bg-sky-100'
+                              : 'bg-slate-50 border-slate-200 text-slate-400 line-through hover:text-slate-600'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-3 rounded-xs shrink-0 ${
+                              trendStreakDurationFilter.short ? 'bg-sky-500' : 'bg-slate-300'
+                            }`}
+                          />
+                          <span>
+                            {isZh ? '短时 <10s' : 'Short <10s'} (
+                            {trendAnalysisModel.streakDurationCounts.short})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleStreakDurationTier('medium')}
+                          aria-pressed={trendStreakDurationFilter.medium}
+                          title={
+                            isZh
+                              ? '切换显示中等持续时长 (10s–60s)'
+                              : 'Toggle Medium streaks (10s–60s)'
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                            trendStreakDurationFilter.medium
+                              ? 'bg-indigo-50 border-indigo-400 text-indigo-800 hover:bg-indigo-100'
+                              : 'bg-slate-50 border-slate-200 text-slate-400 line-through hover:text-slate-600'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-3 rounded-xs shrink-0 ${
+                              trendStreakDurationFilter.medium ? 'bg-indigo-500' : 'bg-slate-300'
+                            }`}
+                          />
+                          <span>
+                            {isZh ? '中时 10–60s' : 'Medium 10–60s'} (
+                            {trendAnalysisModel.streakDurationCounts.medium})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleStreakDurationTier('long')}
+                          aria-pressed={trendStreakDurationFilter.long}
+                          title={
+                            isZh
+                              ? '切换显示长时持续趋势 (>=60s)'
+                              : 'Toggle Long / sustained streaks (>=60s)'
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                            trendStreakDurationFilter.long
+                              ? 'bg-rose-50 border-rose-400 text-rose-800 hover:bg-rose-100'
+                              : 'bg-slate-50 border-slate-200 text-slate-400 line-through hover:text-slate-600'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-3 rounded-xs shrink-0 ${
+                              trendStreakDurationFilter.long ? 'bg-rose-500' : 'bg-slate-300'
+                            }`}
+                          />
+                          <span>
+                            {isZh ? '长时 >=60s' : 'Long >=60s'} (
+                            {trendAnalysisModel.streakDurationCounts.long})
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Main Overlaid Timeline Chart Card */}
               <div className="rounded-xl border border-slate-800 bg-slate-950 text-slate-100 p-4 shadow-sm space-y-3">
@@ -7074,6 +8912,56 @@ export default function App() {
                                 : isZh
                                   ? '时间范围: 最近 24 小时'
                                   : 'Range: Last 24H'}
+                          </span>
+                          <span>×</span>
+                        </button>
+                      )}
+                      {(!trendConfidenceFilter.high ||
+                        !trendConfidenceFilter.medium ||
+                        !trendConfidenceFilter.low) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTrendConfidenceFilter({ high: true, medium: true, low: true })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[10px] font-mono hover:bg-emerald-500/30 cursor-pointer"
+                        >
+                          <span>
+                            {isZh ? '置信度: ' : 'Confidence: '}
+                            {[
+                              trendConfidenceFilter.high ? (isZh ? '高' : 'High') : null,
+                              trendConfidenceFilter.medium ? (isZh ? '中' : 'Med') : null,
+                              trendConfidenceFilter.low ? (isZh ? '低' : 'Low') : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ') || (isZh ? '无' : 'None')}
+                          </span>
+                          <span>×</span>
+                        </button>
+                      )}
+                      {(!trendStreakDurationFilter.short ||
+                        !trendStreakDurationFilter.medium ||
+                        !trendStreakDurationFilter.long) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTrendStreakDurationFilter({
+                              short: true,
+                              medium: true,
+                              long: true,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-[10px] font-mono hover:bg-indigo-500/30 cursor-pointer"
+                        >
+                          <span>
+                            {isZh ? '时长: ' : 'Duration: '}
+                            {[
+                              trendStreakDurationFilter.short ? (isZh ? '短' : 'Short') : null,
+                              trendStreakDurationFilter.medium ? (isZh ? '中' : 'Med') : null,
+                              trendStreakDurationFilter.long ? (isZh ? '长' : 'Long') : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ') || (isZh ? '无' : 'None')}
                           </span>
                           <span>×</span>
                         </button>
@@ -7120,6 +9008,7 @@ export default function App() {
                             e.target.value as '1H' | '6H' | '24H' | 'ALL'
                           );
                           setSelectedTrendTriggerId(null);
+                          setSelectedHeatmapHour(null);
                         }}
                         className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 focus:outline-none focus:border-teal-400 cursor-pointer"
                       >
@@ -7394,6 +9283,7 @@ export default function App() {
                               fillOpacity={isSelected ? 0.24 : 0.11}
                               stroke={isSelected ? '#fda4af' : '#fb7185'}
                               strokeOpacity={isSelected ? 0.8 : 0.25}
+                              className="animate-trend-corridor-entrance"
                             />
                           );
                         })}
@@ -7412,6 +9302,7 @@ export default function App() {
                               stroke={isSelected ? '#fda4af' : '#f43f5e'}
                               strokeWidth={isSelected ? 2 : 1.25}
                               strokeDasharray="3 3"
+                              className="animate-trend-refline-entrance"
                               label={{
                                 value: p.matchedOccurrence
                                   ? `${p.matchedOccurrence.consecutiveIncreases}x · ${p.event}`
@@ -7454,7 +9345,19 @@ export default function App() {
                                 selectedTrendTriggerId !== null &&
                                 pt.matchedOccurrence?.id === selectedTrendTriggerId;
                               return (
-                                <g key={`ta-raw-trig-${pt.index}`}>
+                                <g
+                                  key={`ta-raw-trig-${pt.index}`}
+                                  className="animate-trend-raw-entrance"
+                                >
+                                  <circle
+                                    cx={cx}
+                                    cy={cy}
+                                    r={8}
+                                    fill="none"
+                                    stroke={isSelected ? '#fbbf24' : '#fda4af'}
+                                    strokeWidth={1.4}
+                                    className="animate-trend-marker-beacon"
+                                  />
                                   <polygon
                                     points={`${cx},${cy - 6.5} ${cx + 6.5},${cy} ${cx},${cy + 6.5} ${cx - 6.5},${cy}`}
                                     fill={isSelected ? '#f59e0b' : '#f43f5e'}
@@ -7507,6 +9410,13 @@ export default function App() {
                             const isSelected =
                               selectedTrendTriggerId !== null &&
                               occ?.id === selectedTrendTriggerId;
+                            const isLiveAlertTrigger = Boolean(
+                              occ &&
+                                ((highUsageTrendAlert &&
+                                  (occ.triggeredAtMs === highUsageTrendAlert.triggeredAtMs ||
+                                    occ.id === highUsageTrendOccurrences[0]?.id)) ||
+                                  Date.now() - occ.triggeredAtMs <= 20_000)
+                            );
                             const placeBelow = cy < 48;
                             const badgeY = placeBelow ? cy + 13 : cy - 29;
                             const badgeLabel = occ
@@ -7530,6 +9440,12 @@ export default function App() {
                                         setSelectedTrendTriggerId((prev) =>
                                           prev === occ.id ? null : occ.id
                                         );
+                                        if (selectedHeatmapHour !== null) {
+                                          const occHour = new Date(occ.triggeredAtMs).getHours();
+                                          if (occHour !== selectedHeatmapHour) {
+                                            setSelectedHeatmapHour(null);
+                                          }
+                                        }
                                       }
                                     : undefined
                                 }
@@ -7539,6 +9455,31 @@ export default function App() {
                                     ? `Alert Triggered (${occ.consecutiveIncreases}x · ${pt.event} · +${occ.delta.toFixed(2)} pts)`
                                     : `Alert Triggered (${pt.streak}x · ${pt.event})`}
                                 </title>
+                                {/* Expanding sonar beacon ripple on marker entrance */}
+                                <circle
+                                  cx={cx}
+                                  cy={cy}
+                                  r={10}
+                                  fill="none"
+                                  stroke={strokeHex}
+                                  strokeWidth={1.6}
+                                  className={
+                                    isLiveAlertTrigger
+                                      ? 'animate-trend-marker-beacon-live'
+                                      : 'animate-trend-marker-beacon'
+                                  }
+                                />
+                                {isLiveAlertTrigger && (
+                                  <circle
+                                    cx={cx}
+                                    cy={cy}
+                                    r={11.5}
+                                    fill="none"
+                                    stroke="#fda4af"
+                                    strokeWidth={1.25}
+                                    className="animate-trend-marker-beacon-secondary"
+                                  />
+                                )}
                                 {/* Halo ring highlighting the exact triggered sample */}
                                 <circle
                                   cx={cx}
@@ -7549,17 +9490,13 @@ export default function App() {
                                   stroke={strokeHex}
                                   strokeWidth={1}
                                   strokeOpacity={0.85}
+                                  className={
+                                    isLiveAlertTrigger
+                                      ? 'animate-trend-marker-halo-live'
+                                      : 'animate-trend-anchor-entrance'
+                                  }
                                 />
-                                {/* Connector stem between point and badge */}
-                                <line
-                                  x1={cx}
-                                  y1={placeBelow ? cy + 5 : cy - 5}
-                                  x2={cx}
-                                  y2={placeBelow ? badgeY : badgeY + 16}
-                                  stroke={strokeHex}
-                                  strokeWidth={1.25}
-                                />
-                                {/* Anchor dot on the curve */}
+                                {/* Anchor dot pinned directly on the curve */}
                                 <circle
                                   cx={cx}
                                   cy={cy}
@@ -7567,47 +9504,58 @@ export default function App() {
                                   fill={fillHex}
                                   stroke="#ffffff"
                                   strokeWidth={1.6}
+                                  className="animate-trend-anchor-entrance"
                                 />
-                                {/* Floating Alert Icon + Streak Badge */}
-                                <rect
-                                  x={badgeX}
-                                  y={badgeY}
-                                  width={badgeW}
-                                  height={16}
-                                  rx={4}
-                                  fill={fillHex}
-                                  stroke={strokeHex}
-                                  strokeWidth={1.1}
-                                />
-                                {/* Warning triangle alert icon inside badge */}
-                                <polygon
-                                  points={`${triCenterX},${triTopY} ${triCenterX + 4.5},${triTopY + 8.5} ${triCenterX - 4.5},${triTopY + 8.5}`}
-                                  fill="#fef08a"
-                                />
-                                <rect
-                                  x={triCenterX - 0.65}
-                                  y={triTopY + 2.7}
-                                  width={1.3}
-                                  height={3.2}
-                                  rx={0.5}
-                                  fill="#991b1b"
-                                />
-                                <circle
-                                  cx={triCenterX}
-                                  cy={triTopY + 7.1}
-                                  r={0.7}
-                                  fill="#991b1b"
-                                />
-                                <text
-                                  x={badgeX + 15.5}
-                                  y={badgeY + 11.2}
-                                  fill="#ffffff"
-                                  fontSize={9}
-                                  fontWeight={700}
-                                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                                >
-                                  {badgeLabel}
-                                </text>
+                                {/* Staggered connector stem + floating Alert Icon & Streak Badge */}
+                                <g className="animate-trend-badge-entrance">
+                                  <line
+                                    x1={cx}
+                                    y1={placeBelow ? cy + 5 : cy - 5}
+                                    x2={cx}
+                                    y2={placeBelow ? badgeY : badgeY + 16}
+                                    stroke={strokeHex}
+                                    strokeWidth={1.25}
+                                  />
+                                  <rect
+                                    x={badgeX}
+                                    y={badgeY}
+                                    width={badgeW}
+                                    height={16}
+                                    rx={4}
+                                    fill={fillHex}
+                                    stroke={strokeHex}
+                                    strokeWidth={1.1}
+                                  />
+                                  {/* Warning triangle alert icon inside badge */}
+                                  <polygon
+                                    points={`${triCenterX},${triTopY} ${triCenterX + 4.5},${triTopY + 8.5} ${triCenterX - 4.5},${triTopY + 8.5}`}
+                                    fill="#fef08a"
+                                  />
+                                  <rect
+                                    x={triCenterX - 0.65}
+                                    y={triTopY + 2.7}
+                                    width={1.3}
+                                    height={3.2}
+                                    rx={0.5}
+                                    fill="#991b1b"
+                                  />
+                                  <circle
+                                    cx={triCenterX}
+                                    cy={triTopY + 7.1}
+                                    r={0.7}
+                                    fill="#991b1b"
+                                  />
+                                  <text
+                                    x={badgeX + 15.5}
+                                    y={badgeY + 11.2}
+                                    fill="#ffffff"
+                                    fontSize={9}
+                                    fontWeight={700}
+                                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                                  >
+                                    {badgeLabel}
+                                  </text>
+                                </g>
                               </g>
                             );
                           }
@@ -7649,110 +9597,927 @@ export default function App() {
                 )}
               </div>
 
-              {/* Event Correlation Breakdown & Trigger Occurrences Grid */}
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-                {/* App Event Correlation Table */}
-                <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h2 className="text-xs font-bold text-slate-900">
-                        {isZh
-                          ? '应用事件与连升趋势关联统计 (Event Correlation)'
-                          : 'App Event Correlation Breakdown'}
-                      </h2>
-                      <p className="text-[11px] text-slate-500">
-                        {isZh
-                          ? '点击任意事件行可在上方时间线图表中高亮对应的样本点。'
-                          : 'Click any event row to highlight matching samples on the timeline chart above.'}
-                      </p>
-                    </div>
-                    {trendAnalysisEventFilter !== 'ALL' && (
-                      <button
-                        type="button"
-                        onClick={() => setTrendAnalysisEventFilter('ALL')}
-                        className="px-2 py-1 rounded text-[11px] font-mono bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer"
-                      >
-                        {isZh ? '显示全部' : 'Show All'}
-                      </button>
-                    )}
-                  </div>
+              {/* Hourly Trigger Frequency Heatmap */}
+              {(() => {
+                const currentHour = new Date().getHours();
+                const inspectedHour = hoveredHeatmapHour ?? selectedHeatmapHour;
+                const inspectedBucket =
+                  inspectedHour !== null ? trendAnalysisModel.hourlyDensity[inspectedHour] : null;
+                return (
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <h2 className="text-xs font-bold text-slate-900">
+                          {isZh
+                            ? '按时段触发频次热力分布 (24 小时触发密度)'
+                            : 'Hourly Alert Trigger Density (24-Hour Heatmap)'}
+                        </h2>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                          {inspectedBucket ? (
+                            <>
+                              <span className="font-semibold text-slate-800">
+                                {inspectedBucket.rangeLabel}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-rose-700 font-semibold">
+                                {inspectedBucket.count}{' '}
+                                {isZh
+                                  ? '次触发'
+                                  : `trigger${inspectedBucket.count === 1 ? '' : 's'}`}
+                              </span>
+                              {inspectedBucket.count > 0 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {inspectedBucket.highImpactCount}{' '}
+                                    {isZh ? '高负载' : 'High-Impact'}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {isZh
+                                      ? `均值置信度 ${inspectedBucket.avgConfidencePct}%`
+                                      : `Avg Conf ${inspectedBucket.avgConfidencePct}%`}
+                                  </span>
+                                </>
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              <span>
+                                {isZh
+                                  ? `活跃时段 ${trendAnalysisModel.activeHourCount}/24`
+                                  : `${trendAnalysisModel.activeHourCount}/24 active hours`}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {trendAnalysisModel.peakHourBucket
+                                  ? isZh
+                                    ? `峰值时段 ${trendAnalysisModel.peakHourBucket.label} (${trendAnalysisModel.peakHourBucket.count} 次)`
+                                    : `Peak ${trendAnalysisModel.peakHourBucket.label} (${trendAnalysisModel.peakHourBucket.count})`
+                                  : isZh
+                                    ? '点击任意时段方块可筛选对应触发记录'
+                                    : 'Click any hour block to filter trigger trails'}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs font-mono">
-                      <thead>
-                        <tr className="border-b border-slate-200 text-[10.5px] text-slate-500">
-                          <th className="py-1.5 pr-2 font-semibold">App Event</th>
-                          <th className="py-1.5 px-2 font-semibold text-right">
-                            {isZh ? '样本数' : 'Samples'}
-                          </th>
-                          <th className="py-1.5 px-2 font-semibold text-right">
-                            {isZh ? '达标连升步' : 'Streak Steps'}
-                          </th>
-                          <th className="py-1.5 px-2 font-semibold text-right">
-                            {isZh ? '关联触发' : 'In Triggers'}
-                          </th>
-                          <th className="py-1.5 pl-2 font-semibold text-right">
-                            {isZh ? '峰值 Δ' : 'Peak Δ'}
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {trendAnalysisModel.eventStats.map((stat) => {
-                          const isSelected = trendAnalysisEventFilter === stat.event;
-                          return (
-                            <tr
-                              key={stat.event}
-                              onClick={() =>
-                                setTrendAnalysisEventFilter((prev) =>
-                                  prev === stat.event ? 'ALL' : stat.event
+                      <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono text-slate-500">
+                        {selectedHeatmapHour !== null && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedHeatmapHour(null)}
+                            className="px-2 py-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold transition-colors cursor-pointer"
+                          >
+                            {isZh
+                              ? `时段筛选: ${String(selectedHeatmapHour).padStart(2, '0')}:00 ×`
+                              : `Hour ${String(selectedHeatmapHour).padStart(2, '0')}:00 ×`}
+                          </button>
+                        )}
+                        <div
+                          className="inline-flex items-center gap-1"
+                          aria-label={isZh ? '触发密度图例' : 'Trigger density scale'}
+                        >
+                          <span>{isZh ? '无 (0)' : '0'}</span>
+                          <span className="w-3 h-3 rounded-sm border border-slate-200 bg-slate-100" />
+                          <span className="w-3 h-3 rounded-sm border border-rose-200 bg-rose-100" />
+                          <span className="w-3 h-3 rounded-sm border border-rose-400 bg-rose-300" />
+                          <span className="w-3 h-3 rounded-sm border border-rose-600 bg-rose-500" />
+                          <span className="w-3 h-3 rounded-sm border border-rose-800 bg-rose-700" />
+                          <span>
+                            {trendAnalysisModel.maxHourlyCount > 0
+                              ? `${isZh ? '峰值' : 'Peak'} (${trendAnalysisModel.maxHourlyCount})`
+                              : isZh
+                                ? '高'
+                                : 'Peak'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-12 lg:grid-cols-[repeat(24,minmax(0,1fr))] gap-1.5">
+                      {trendAnalysisModel.hourlyDensity.map((bucket) => {
+                        const isHourSelected = selectedHeatmapHour === bucket.hour;
+                        const isCurrentHour = currentHour === bucket.hour;
+                        const cellToneClasses =
+                          bucket.intensityLevel === 0
+                            ? 'border-slate-200 bg-slate-100 text-slate-400 hover:border-slate-300 hover:bg-slate-200/70'
+                            : bucket.intensityLevel === 1
+                              ? 'border-rose-200 bg-rose-100 text-rose-900 hover:border-rose-300'
+                              : bucket.intensityLevel === 2
+                                ? 'border-rose-400 bg-rose-300 text-rose-950 hover:border-rose-500'
+                                : bucket.intensityLevel === 3
+                                  ? 'border-rose-600 bg-rose-500 text-white hover:border-rose-700'
+                                  : 'border-rose-800 bg-rose-700 text-white hover:border-rose-900';
+
+                        return (
+                          <div key={bucket.hour} className="flex flex-col items-center gap-1 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextHour = isHourSelected ? null : bucket.hour;
+                                setSelectedHeatmapHour(nextHour);
+                                if (nextHour !== null && bucket.latestOccId) {
+                                  setSelectedTrendTriggerId(bucket.latestOccId);
+                                }
+                              }}
+                              onMouseEnter={() => setHoveredHeatmapHour(bucket.hour)}
+                              onMouseLeave={() =>
+                                setHoveredHeatmapHour((prev) =>
+                                  prev === bucket.hour ? null : prev
                                 )
                               }
-                              className={`cursor-pointer transition-colors ${
-                                isSelected
-                                  ? 'bg-sky-50 text-sky-900'
-                                  : 'hover:bg-slate-50 text-slate-700'
+                              onFocus={() => setHoveredHeatmapHour(bucket.hour)}
+                              onBlur={() =>
+                                setHoveredHeatmapHour((prev) =>
+                                  prev === bucket.hour ? null : prev
+                                )
+                              }
+                              aria-pressed={isHourSelected}
+                              title={
+                                bucket.count > 0
+                                  ? `${bucket.rangeLabel} · ${bucket.count} trigger${bucket.count === 1 ? '' : 's'} (${bucket.highImpactCount} High-Impact · Avg Conf ${bucket.avgConfidencePct}%)`
+                                  : `${bucket.rangeLabel} · 0 triggers`
+                              }
+                              className={`w-full h-9 rounded-md border flex items-center justify-center font-mono text-[11px] font-bold tabular-nums transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 ${cellToneClasses} ${
+                                isHourSelected ? 'ring-2 ring-slate-900 ring-offset-1' : ''
                               }`}
                             >
-                              <td className="py-2 pr-2 font-semibold flex items-center gap-1.5">
-                                <span
-                                  className={`inline-block w-2 h-2 rounded-full shrink-0 ${
-                                    stat.triggerInvolvementCount > 0
-                                      ? 'bg-rose-500'
-                                      : stat.streakStepCount > 0
-                                        ? 'bg-amber-500'
-                                        : 'bg-slate-300'
-                                  }`}
-                                />
-                                <span className="truncate">{stat.event}</span>
-                              </td>
-                              <td className="py-2 px-2 text-right tabular-nums">{stat.totalCount}</td>
-                              <td className="py-2 px-2 text-right tabular-nums text-amber-700 font-semibold">
-                                {stat.streakStepCount}
-                              </td>
-                              <td className="py-2 px-2 text-right tabular-nums">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                    stat.triggerInvolvementCount > 0
-                                      ? 'bg-rose-100 text-rose-700'
-                                      : 'bg-slate-100 text-slate-500'
-                                  }`}
-                                >
-                                  {stat.triggerInvolvementCount}
-                                </span>
-                              </td>
-                              <td className="py-2 pl-2 text-right tabular-nums">
-                                {stat.maxDelta >= 0 ? '+' : ''}
-                                {stat.maxDelta.toFixed(2)}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
+                              {bucket.count > 0 ? bucket.count : '·'}
+                            </button>
+                            <span
+                              className={`text-[9.5px] font-mono tabular-nums leading-none ${
+                                isHourSelected
+                                  ? 'font-bold text-rose-700'
+                                  : isCurrentHour
+                                    ? 'font-bold text-teal-700 underline decoration-teal-500 decoration-2 underline-offset-2'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              {bucket.shortLabel}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Streak Count vs. Score Delta Correlation Heatmap */}
+              {(() => {
+                const corr = trendAnalysisModel.streakDeltaCorrelation;
+                const activeCellKey = hoveredCorrelationCell ?? selectedCorrelationCell;
+                const inspectedCell = activeCellKey
+                  ? corr.cellMap.get(activeCellKey) ?? null
+                  : null;
+                const selectedCellObj = selectedCorrelationCell
+                  ? corr.cellMap.get(selectedCorrelationCell) ?? null
+                  : null;
+                return (
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <h2 className="text-xs font-bold text-slate-900">
+                          {isZh
+                            ? '连升次数 × 功耗增量 高负载相关性热力图 (Streak Count vs. Score Delta)'
+                            : 'Streak Count vs. Score Delta Correlation Heatmap'}
+                        </h2>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                          {inspectedCell ? (
+                            <>
+                              <span className="font-semibold text-slate-800">
+                                {inspectedCell.streakLabel} · Δ {inspectedCell.deltaLabel}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span
+                                className={
+                                  inspectedCell.highLoadCount > 0
+                                    ? 'text-rose-700 font-semibold'
+                                    : 'text-slate-700 font-semibold'
+                                }
+                              >
+                                {inspectedCell.highLoadCount}/{inspectedCell.totalCount}{' '}
+                                {isZh ? '高负载触发' : 'High-Load'} ({inspectedCell.highLoadRatePct}%)
+                              </span>
+                              {inspectedCell.totalCount > 0 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {isZh ? '均值 Δ' : 'Avg Δ'} +
+                                    {inspectedCell.avgDelta.toFixed(2)}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {isZh
+                                      ? `均值置信度 ${inspectedCell.avgConfidencePct}%`
+                                      : `Avg Conf ${inspectedCell.avgConfidencePct}%`}
+                                  </span>
+                                </>
+                              )}
+                            </>
+                          ) : corr.hotspotCell ? (
+                            <>
+                              <span className="text-rose-700 font-semibold">
+                                {isZh ? '最强高负载组合:' : 'Peak High-Load Hotspot:'}{' '}
+                                {corr.hotspotCell.streakLabel} × {corr.hotspotCell.deltaLabel}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {corr.hotspotCell.highLoadCount}/{corr.hotspotCell.totalCount}{' '}
+                                {isZh ? '高负载' : 'High-Load'} ({corr.hotspotCell.highLoadRatePct}%)
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {isZh
+                                  ? '点击任意有数据单元格可筛选触发记录'
+                                  : 'Click any populated cell to filter trigger trails'}
+                              </span>
+                            </>
+                          ) : (
+                            <span>
+                              {isZh
+                                ? `当前筛选共 ${corr.totalTriggers} 条触发 (${corr.totalHighLoadCount} 次高负载 · ${corr.overallHighLoadRatePct}%)`
+                                : `${corr.totalTriggers} triggers in scope (${corr.totalHighLoadCount} High-Load · ${corr.overallHighLoadRatePct}%)`}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono text-slate-500">
+                        {selectedCellObj && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedCorrelationCell(null)}
+                            className="px-2 py-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold transition-colors cursor-pointer"
+                          >
+                            {isZh
+                              ? `组合筛选: ${selectedCellObj.streakLabel} · ${selectedCellObj.deltaShortLabel} ×`
+                              : `Cell: ${selectedCellObj.streakLabel} · ${selectedCellObj.deltaShortLabel} ×`}
+                          </button>
+                        )}
+                        <div
+                          className="inline-flex items-center gap-1"
+                          aria-label={
+                            isZh ? '高负载相关性强度图例' : 'High-load correlation intensity scale'
+                          }
+                        >
+                          <span>{isZh ? '无/0%' : '0%'}</span>
+                          <span className="w-3 h-3 rounded-sm border border-slate-200 bg-slate-50" />
+                          <span className="w-3 h-3 rounded-sm border border-slate-300 bg-slate-100" />
+                          <span className="w-3 h-3 rounded-sm border border-amber-200 bg-amber-100" />
+                          <span className="w-3 h-3 rounded-sm border border-orange-300 bg-orange-300" />
+                          <span className="w-3 h-3 rounded-sm border border-rose-500 bg-rose-500" />
+                          <span className="w-3 h-3 rounded-sm border border-rose-800 bg-rose-700" />
+                          <span>{isZh ? '强关联' : 'Peak'}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_250px] gap-4 items-stretch">
+                      {/* 2D Matrix Grid */}
+                      <div className="overflow-x-auto">
+                        <div className="min-w-[460px] space-y-1.5">
+                          <div className="grid grid-cols-[64px_repeat(5,minmax(0,1fr))_68px] gap-1.5 items-center text-[10px] font-mono text-slate-500">
+                            <div className="text-right pr-1 font-semibold text-slate-600">
+                              {isZh ? '连升 \\ Δ' : 'Streak \\ Δ'}
+                            </div>
+                            {SCORE_DELTA_HEATMAP_BUCKETS.map((dBucket) => (
+                              <div
+                                key={dBucket.key}
+                                className="text-center font-semibold text-slate-600 whitespace-nowrap"
+                              >
+                                {dBucket.label}
+                              </div>
+                            ))}
+                            <div className="text-right pl-1 font-semibold text-slate-600 whitespace-nowrap">
+                              {isZh ? '行高负载率' : 'Row Rate'}
+                            </div>
+                          </div>
+
+                          {corr.rows.map((row) => (
+                            <div
+                              key={row.key}
+                              className="grid grid-cols-[64px_repeat(5,minmax(0,1fr))_68px] gap-1.5 items-center"
+                            >
+                              <div className="text-right pr-1 font-mono text-[11px] font-bold text-slate-700 tabular-nums whitespace-nowrap">
+                                {row.label}
+                              </div>
+                              {row.cells.map((cell) => {
+                                const isCellSelected = selectedCorrelationCell === cell.key;
+                                const cellToneClasses =
+                                  cell.totalCount === 0
+                                    ? 'border-slate-200 bg-slate-50 text-slate-300 cursor-default'
+                                    : cell.highLoadCount === 0
+                                      ? 'border-slate-300 bg-slate-100 text-slate-700 hover:border-slate-400 cursor-pointer'
+                                      : cell.intensityLevel === 1
+                                        ? 'border-amber-200 bg-amber-100 text-amber-950 hover:border-amber-400 cursor-pointer'
+                                        : cell.intensityLevel === 2
+                                          ? 'border-orange-300 bg-orange-300/85 text-orange-950 hover:border-orange-500 cursor-pointer'
+                                          : cell.intensityLevel === 3
+                                            ? 'border-rose-500 bg-rose-500 text-white hover:border-rose-700 cursor-pointer'
+                                            : 'border-rose-800 bg-rose-700 text-white hover:border-rose-950 cursor-pointer';
+                                return (
+                                  <button
+                                    key={cell.key}
+                                    type="button"
+                                    disabled={cell.totalCount === 0}
+                                    onClick={() => {
+                                      if (cell.totalCount === 0) return;
+                                      const nextKey = isCellSelected ? null : cell.key;
+                                      setSelectedCorrelationCell(nextKey);
+                                      if (nextKey !== null && cell.latestOccId) {
+                                        setSelectedTrendTriggerId(cell.latestOccId);
+                                      }
+                                    }}
+                                    onMouseEnter={() => setHoveredCorrelationCell(cell.key)}
+                                    onMouseLeave={() =>
+                                      setHoveredCorrelationCell((prev) =>
+                                        prev === cell.key ? null : prev
+                                      )
+                                    }
+                                    onFocus={() => setHoveredCorrelationCell(cell.key)}
+                                    onBlur={() =>
+                                      setHoveredCorrelationCell((prev) =>
+                                        prev === cell.key ? null : prev
+                                      )
+                                    }
+                                    aria-pressed={isCellSelected}
+                                    title={
+                                      cell.totalCount > 0
+                                        ? `${cell.streakLabel} × ${cell.deltaLabel}: ${cell.highLoadCount}/${cell.totalCount} High-Load (${cell.highLoadRatePct}%) · Avg Conf ${cell.avgConfidencePct}%`
+                                        : `${cell.streakLabel} × ${cell.deltaLabel}: 0 triggers`
+                                    }
+                                    className={`h-11 rounded-md border flex flex-col items-center justify-center font-mono tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 ${cellToneClasses} ${
+                                      isCellSelected ? 'ring-2 ring-slate-900 ring-offset-1' : ''
+                                    }`}
+                                  >
+                                    {cell.totalCount > 0 ? (
+                                      <>
+                                        <span className="text-[11px] font-bold leading-tight">
+                                          {cell.highLoadRatePct}%
+                                        </span>
+                                        <span className="text-[9.5px] opacity-85 leading-tight">
+                                          {cell.highLoadCount}/{cell.totalCount}
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <span className="text-xs">·</span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                              <div className="text-right pl-1 font-mono text-[10.5px] tabular-nums whitespace-nowrap">
+                                {row.marginal.totalCount > 0 ? (
+                                  <span
+                                    className={
+                                      row.marginal.highLoadCount > 0
+                                        ? 'font-bold text-rose-700'
+                                        : 'text-slate-500'
+                                    }
+                                  >
+                                    {row.marginal.highLoadRatePct}%{' '}
+                                    <span className="text-[9.5px] font-normal text-slate-400">
+                                      ({row.marginal.highLoadCount}/{row.marginal.totalCount})
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-300">—</span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+
+                          {/* Column Marginal Summary Row */}
+                          <div className="pt-1 border-t border-slate-100 grid grid-cols-[64px_repeat(5,minmax(0,1fr))_68px] gap-1.5 items-center text-[10px] font-mono tabular-nums">
+                            <div className="text-right pr-1 font-semibold text-slate-500 whitespace-nowrap">
+                              {isZh ? '列高负载率' : 'Col Rate'}
+                            </div>
+                            {corr.deltaMarginals.map((col) => (
+                              <div key={col.key} className="text-center whitespace-nowrap">
+                                {col.totalCount > 0 ? (
+                                  <span
+                                    className={
+                                      col.highLoadCount > 0
+                                        ? 'font-semibold text-rose-700'
+                                        : 'text-slate-500'
+                                    }
+                                  >
+                                    {col.highLoadRatePct}%{' '}
+                                    <span className="text-[9px] font-normal text-slate-400">
+                                      ({col.highLoadCount}/{col.totalCount})
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-300">—</span>
+                                )}
+                              </div>
+                            ))}
+                            <div className="text-right pl-1 font-bold text-slate-800 whitespace-nowrap">
+                              {corr.overallHighLoadRatePct}%
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Marginal Correlation Driver Insights */}
+                      <div className="border-t lg:border-t-0 lg:border-l border-slate-100 pt-3 lg:pt-0 lg:pl-4 flex flex-col justify-between gap-2 text-xs">
+                        <div className="space-y-2.5">
+                          <div className="text-[11px] font-bold text-slate-900">
+                            {isZh ? '高负载关联特征摘要' : 'High-Load Driver Summary'}
+                          </div>
+
+                          <div className="space-y-2 divide-y divide-slate-100 text-[11px] font-mono">
+                            <div className="pt-0.5 flex items-baseline justify-between gap-2">
+                              <span className="text-slate-500">
+                                {isZh ? '整体高负载占比' : 'High-Load Share'}
+                              </span>
+                              <span className="font-bold text-slate-900 tabular-nums">
+                                {corr.overallHighLoadRatePct}% ({corr.totalHighLoadCount}/
+                                {corr.totalTriggers})
+                              </span>
+                            </div>
+
+                            <div className="pt-2 flex items-baseline justify-between gap-2">
+                              <span className="text-slate-500">
+                                {isZh ? '最高危连升档' : 'Peak Streak Tier'}
+                              </span>
+                              <span className="font-bold text-rose-700 tabular-nums">
+                                {corr.peakStreakMarginal
+                                  ? `${corr.peakStreakMarginal.label} (${corr.peakStreakMarginal.highLoadRatePct}%)`
+                                  : '—'}
+                              </span>
+                            </div>
+
+                            <div className="pt-2 flex items-baseline justify-between gap-2">
+                              <span className="text-slate-500">
+                                {isZh ? '最高危增量档' : 'Peak Delta Tier'}
+                              </span>
+                              <span className="font-bold text-rose-700 tabular-nums">
+                                {corr.peakDeltaMarginal
+                                  ? `${corr.peakDeltaMarginal.shortLabel} pts (${corr.peakDeltaMarginal.highLoadRatePct}%)`
+                                  : '—'}
+                              </span>
+                            </div>
+
+                            <div className="pt-2 space-y-0.5">
+                              <div className="text-slate-500">
+                                {isZh ? '最强热点组合' : 'Strongest Hotspot'}
+                              </div>
+                              <div className="font-bold text-slate-900 tabular-nums">
+                                {corr.hotspotCell
+                                  ? `${corr.hotspotCell.streakLabel} × ${corr.hotspotCell.deltaLabel} · ${corr.hotspotCell.highLoadCount}/${corr.hotspotCell.totalCount} (${corr.hotspotCell.highLoadRatePct}%)`
+                                  : isZh
+                                    ? '暂无高负载触发组合'
+                                    : 'No high-load triggers in range'}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <p className="text-[10.5px] text-slate-500 leading-relaxed">
+                          {isZh
+                            ? '百分比表示该组合触发同时落入 High 负载区间 (>=阈值) 的比例；右下角为高增幅长连升热点区。'
+                            : 'Percentages show the share of triggers in each cell that reached the High-Load battery threshold.'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Event Correlation & Streak Duration Breakdown + Trigger Occurrences Grid */}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+                <div className="space-y-4">
+                  {/* App Event Correlation Table */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-xs font-bold text-slate-900">
+                          {isZh
+                            ? '应用事件与连升趋势关联统计 (Event Correlation)'
+                            : 'App Event Correlation Breakdown'}
+                        </h2>
+                        <p className="text-[11px] text-slate-500">
+                          {isZh
+                            ? '点击任意事件行可在上方时间线图表中高亮对应的样本点。'
+                            : 'Click any event row to highlight matching samples on the timeline chart above.'}
+                        </p>
+                      </div>
+                      {trendAnalysisEventFilter !== 'ALL' && (
+                        <button
+                          type="button"
+                          onClick={() => setTrendAnalysisEventFilter('ALL')}
+                          className="px-2 py-1 rounded text-[11px] font-mono bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer"
+                        >
+                          {isZh ? '显示全部' : 'Show All'}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs font-mono">
+                        <thead>
+                          <tr className="border-b border-slate-200 text-[10.5px] text-slate-500">
+                            <th className="py-1.5 pr-2 font-semibold">App Event</th>
+                            <th className="py-1.5 px-2 font-semibold text-right">
+                              {isZh ? '样本数' : 'Samples'}
+                            </th>
+                            <th className="py-1.5 px-2 font-semibold text-right">
+                              {isZh ? '达标连升步' : 'Streak Steps'}
+                            </th>
+                            <th className="py-1.5 px-2 font-semibold text-right">
+                              {isZh ? '关联触发' : 'In Triggers'}
+                            </th>
+                            <th className="py-1.5 px-2 font-semibold text-right">
+                              {isZh ? '平均持续' : 'Avg Duration'}
+                            </th>
+                            <th className="py-1.5 pl-2 font-semibold text-right">
+                              {isZh ? '峰值 Δ' : 'Peak Δ'}
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {trendAnalysisModel.eventStats.map((stat) => {
+                            const isSelected = trendAnalysisEventFilter === stat.event;
+                            return (
+                              <tr
+                                key={stat.event}
+                                onClick={() =>
+                                  setTrendAnalysisEventFilter((prev) =>
+                                    prev === stat.event ? 'ALL' : stat.event
+                                  )
+                                }
+                                className={`cursor-pointer transition-colors ${
+                                  isSelected
+                                    ? 'bg-sky-50 text-sky-900'
+                                    : 'hover:bg-slate-50 text-slate-700'
+                                }`}
+                              >
+                                <td className="py-2 pr-2 font-semibold flex items-center gap-1.5">
+                                  <span
+                                    className={`inline-block w-2 h-2 rounded-full shrink-0 ${
+                                      stat.triggerInvolvementCount > 0
+                                        ? 'bg-rose-500'
+                                        : stat.streakStepCount > 0
+                                          ? 'bg-amber-500'
+                                          : 'bg-slate-300'
+                                    }`}
+                                  />
+                                  <span className="truncate">{stat.event}</span>
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums">{stat.totalCount}</td>
+                                <td className="py-2 px-2 text-right tabular-nums text-amber-700 font-semibold">
+                                  {stat.streakStepCount}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                      stat.triggerInvolvementCount > 0
+                                        ? 'bg-rose-100 text-rose-700'
+                                        : 'bg-slate-100 text-slate-500'
+                                    }`}
+                                  >
+                                    {stat.triggerInvolvementCount}
+                                  </span>
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums text-indigo-700 font-semibold whitespace-nowrap">
+                                  {stat.triggerDurationCount > 0
+                                    ? formatStreakDuration(stat.avgStreakDurationMs)
+                                    : '—'}
+                                </td>
+                                <td className="py-2 pl-2 text-right tabular-nums">
+                                  {stat.maxDelta >= 0 ? '+' : ''}
+                                  {stat.maxDelta.toFixed(2)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                        <tfoot>
+                          <tr
+                            title={
+                              isZh
+                                ? '汇总全部连升时长层级 (Short / Medium / Long) 的平均持续时间，直观反映整体高负载持续趋势'
+                                : 'Aggregated streak duration averages across Short (<10s), Medium (10-60s), and Long (>=60s) tiers'
+                            }
+                            className="border-t border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-800"
+                          >
+                            <td className="py-2 pr-2">
+                              <div>{isZh ? '全层级汇总 (All Tiers)' : 'All Tiers Summary'}</div>
+                              <div className="text-[9.5px] font-normal text-slate-500 tabular-nums whitespace-nowrap">
+                                {trendAnalysisModel.streakDurationBreakdown
+                                  .map((row) => {
+                                    const prefix =
+                                      row.tier === 'short'
+                                        ? isZh
+                                          ? '短'
+                                          : 'S'
+                                        : row.tier === 'medium'
+                                          ? isZh
+                                            ? '中'
+                                            : 'M'
+                                          : isZh
+                                            ? '长'
+                                            : 'L';
+                                    const val =
+                                      row.count > 0
+                                        ? formatStreakDuration(row.avgDurationMs)
+                                        : '—';
+                                    return `${prefix}: ${val}`;
+                                  })
+                                  .join(' · ')}
+                              </div>
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                              {trendAnalysisModel.eventStatsSummary.totalSamples}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums text-amber-800 whitespace-nowrap">
+                              {trendAnalysisModel.eventStatsSummary.totalStreakSteps}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums text-rose-700 whitespace-nowrap">
+                              {trendAnalysisModel.eventStatsSummary.totalTriggers}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums text-indigo-800 font-bold whitespace-nowrap">
+                              {trendAnalysisModel.eventStatsSummary.totalTriggers > 0
+                                ? formatStreakDuration(
+                                    trendAnalysisModel.eventStatsSummary.overallAvgDurationMs
+                                  )
+                                : '—'}
+                            </td>
+                            <td className="py-2 pl-2 text-right tabular-nums whitespace-nowrap">
+                              {trendAnalysisModel.eventStatsSummary.peakDelta >= 0 ? '+' : ''}
+                              {trendAnalysisModel.eventStatsSummary.peakDelta.toFixed(2)}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* Streak Duration Tier Breakdown Table */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-xs font-bold text-slate-900">
+                          {isZh
+                            ? '连升持续时长分级对比 (Streak Duration Breakdown)'
+                            : 'Streak Duration Breakdown'}
+                        </h2>
+                        <p className="text-[11px] text-slate-500">
+                          {isZh
+                            ? '对比短时 (<10s)、中时 (10–60s) 与长时 (>=60s) 触发的平均持续时长与负载特征；点击行可聚焦对应层级。'
+                            : 'Compare average streak duration across Short (<10s), Medium (10–60s), and Long (>=60s) tiers; click a row to isolate.'}
+                        </p>
+                      </div>
+                      {(!trendStreakDurationFilter.short ||
+                        !trendStreakDurationFilter.medium ||
+                        !trendStreakDurationFilter.long) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTrendStreakDurationFilter({
+                              short: true,
+                              medium: true,
+                              long: true,
+                            });
+                            setSelectedTrendTriggerId(null);
+                          }}
+                          className="px-2 py-1 rounded text-[11px] font-mono bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {isZh ? '显示全部' : 'Show All'}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs font-mono">
+                        <thead>
+                          <tr className="border-b border-slate-200 text-[10.5px] text-slate-500">
+                            <th className="py-1.5 pr-2 font-semibold">
+                              {isZh ? '时长分级' : 'Duration Tier'}
+                            </th>
+                            <th className="py-1.5 px-2 font-semibold text-right">
+                              {isZh ? '触发数' : 'Triggers'}
+                            </th>
+                            <th className="py-1.5 px-2 font-semibold text-right">
+                              {isZh ? '平均持续' : 'Avg Duration'}
+                            </th>
+                            <th className="py-1.5 px-2 font-semibold text-right">
+                              {isZh ? '最长持续' : 'Max Duration'}
+                            </th>
+                            <th className="py-1.5 px-2 font-semibold text-right">
+                              {isZh ? '均值 Δ' : 'Avg Δ'}
+                            </th>
+                            <th className="py-1.5 pl-2 font-semibold text-right">
+                              {isZh ? '均值置信度' : 'Avg Conf'}
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {trendAnalysisModel.streakDurationBreakdown.map((row) => {
+                            const isTierActive = trendStreakDurationFilter[row.tier];
+                            const isIsolated =
+                              isTierActive &&
+                              (['short', 'medium', 'long'] as const).every((t) =>
+                                t === row.tier
+                                  ? trendStreakDurationFilter[t]
+                                  : !trendStreakDurationFilter[t]
+                              );
+                            const barColor =
+                              row.tier === 'short'
+                                ? 'bg-sky-500'
+                                : row.tier === 'medium'
+                                  ? 'bg-indigo-500'
+                                  : 'bg-rose-500';
+                            const tierLabel =
+                              row.tier === 'short'
+                                ? isZh
+                                  ? '短时 <10s'
+                                  : 'Short (<10s)'
+                                : row.tier === 'medium'
+                                  ? isZh
+                                    ? '中时 10–60s'
+                                    : 'Medium (10–60s)'
+                                  : isZh
+                                    ? '长时 >=60s'
+                                    : 'Long (>=60s)';
+                            const avgDurBadgeClass =
+                              row.count === 0
+                                ? 'text-slate-400'
+                                : row.tier === 'short'
+                                  ? 'text-sky-700 font-bold'
+                                  : row.tier === 'medium'
+                                    ? 'text-indigo-700 font-bold'
+                                    : 'text-rose-700 font-bold';
+                            return (
+                              <tr
+                                key={row.tier}
+                                onClick={() => {
+                                  if (isIsolated) {
+                                    setTrendStreakDurationFilter({
+                                      short: true,
+                                      medium: true,
+                                      long: true,
+                                    });
+                                  } else {
+                                    setTrendStreakDurationFilter({
+                                      short: row.tier === 'short',
+                                      medium: row.tier === 'medium',
+                                      long: row.tier === 'long',
+                                    });
+                                  }
+                                  setSelectedTrendTriggerId(null);
+                                }}
+                                title={
+                                  isIsolated
+                                    ? isZh
+                                      ? '点击恢复显示所有持续时长层级'
+                                      : 'Click to show all duration tiers'
+                                    : isZh
+                                      ? `点击仅筛选 ${tierLabel} 触发记录`
+                                      : `Click to filter only ${tierLabel} triggers`
+                                }
+                                className={`cursor-pointer transition-colors ${
+                                  isIsolated
+                                    ? 'bg-indigo-50/80 text-slate-900'
+                                    : isTierActive
+                                      ? 'hover:bg-slate-50 text-slate-700'
+                                      : 'opacity-45 hover:opacity-75 text-slate-500'
+                                }`}
+                              >
+                                <td className="py-2 pr-2 font-semibold whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-2">
+                                    <span
+                                      className={`inline-block w-1.5 h-3.5 rounded-xs shrink-0 ${barColor}`}
+                                    />
+                                    <span>{tierLabel}</span>
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                                  <span className="font-semibold text-slate-800">{row.count}</span>
+                                  <span className="text-[10px] text-slate-400 ml-1">
+                                    ({row.sharePct}%)
+                                  </span>
+                                </td>
+                                <td className={`py-2 px-2 text-right tabular-nums whitespace-nowrap ${avgDurBadgeClass}`}>
+                                  {row.count > 0 ? formatStreakDuration(row.avgDurationMs) : '—'}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap text-slate-600">
+                                  {row.count > 0 ? formatStreakDuration(row.maxDurationMs) : '—'}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                                  {row.count > 0
+                                    ? `${row.avgDelta >= 0 ? '+' : ''}${row.avgDelta.toFixed(2)}`
+                                    : '—'}
+                                </td>
+                                <td className="py-2 pl-2 text-right tabular-nums whitespace-nowrap">
+                                  {row.count > 0 ? `${row.avgConfidencePct}%` : '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                        <tfoot>
+                          <tr className="border-t border-slate-200 bg-slate-50/70 text-[11px] font-semibold text-slate-800">
+                            <td className="py-2 pr-2 whitespace-nowrap">
+                              {isZh ? '全部层级均值' : 'All Tiers Avg'}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                              {trendAnalysisModel.streakDurationOverall.count}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap text-slate-900">
+                              {trendAnalysisModel.streakDurationOverall.count > 0
+                                ? formatStreakDuration(
+                                    trendAnalysisModel.streakDurationOverall.avgDurationMs
+                                  )
+                                : '—'}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap text-slate-700">
+                              {trendAnalysisModel.streakDurationOverall.count > 0
+                                ? formatStreakDuration(
+                                    trendAnalysisModel.streakDurationOverall.maxDurationMs
+                                  )
+                                : '—'}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                              {trendAnalysisModel.streakDurationOverall.count > 0
+                                ? `${
+                                    trendAnalysisModel.streakDurationOverall.avgDelta >= 0 ? '+' : ''
+                                  }${trendAnalysisModel.streakDurationOverall.avgDelta.toFixed(2)}`
+                                : '—'}
+                            </td>
+                            <td className="py-2 pl-2 text-right tabular-nums whitespace-nowrap">
+                              {trendAnalysisModel.streakDurationOverall.count > 0
+                                ? `${trendAnalysisModel.streakDurationOverall.avgConfidencePct}%`
+                                : '—'}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
                   </div>
                 </div>
 
                 {/* Trigger-to-Event Trail List */}
+                {(() => {
+                  const trimmedTrailQuery = trendEventTrailQuery.trim();
+                  const trailQueryTokens = parseEventTrailSearchTokens(trimmedTrailQuery);
+                  const preTrailOccurrences = trendAnalysisModel.rangeOccurrences.filter((occ) => {
+                    const matchesHour =
+                      selectedHeatmapHour === null ||
+                      new Date(occ.triggeredAtMs).getHours() === selectedHeatmapHour;
+                    const matchesCorrCell =
+                      selectedCorrelationCell === null ||
+                      `${classifyStreakCountBucket(occ.consecutiveIncreases)}:${classifyScoreDeltaBucket(occ.delta)}` ===
+                        selectedCorrelationCell;
+                    return matchesHour && matchesCorrCell;
+                  });
+                  const visibleRangeOccurrences = trimmedTrailQuery
+                    ? preTrailOccurrences.filter((occ) =>
+                        matchesEventTrailQuery(occ.events, trimmedTrailQuery)
+                      )
+                    : preTrailOccurrences;
+
+                  // Derive top recurring 2-step sequences for quick filtering
+                  const topTrailSequences = (() => {
+                    const pairCounts = new Map<string, number>();
+                    for (const occ of preTrailOccurrences) {
+                      const seenInOcc = new Set<string>();
+                      for (let i = 0; i < occ.events.length - 1; i++) {
+                        const pair = `${occ.events[i]} -> ${occ.events[i + 1]}`;
+                        if (!seenInOcc.has(pair)) {
+                          seenInOcc.add(pair);
+                          pairCounts.set(pair, (pairCounts.get(pair) ?? 0) + 1);
+                        }
+                      }
+                    }
+                    return Array.from(pairCounts.entries())
+                      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+                      .slice(0, 4)
+                      .map(([seq, count]) => ({ seq, count }));
+                  })();
+
+                  const selectedCorrCellInfo = selectedCorrelationCell
+                    ? trendAnalysisModel.streakDeltaCorrelation.cellMap.get(
+                        selectedCorrelationCell
+                      ) ?? null
+                    : null;
+                  const occurrenceById = new Map(
+                    highUsageTrendOccurrences.map((item) => [item.id, item])
+                  );
+                  const compareOccA = trendCompareIds[0]
+                    ? occurrenceById.get(trendCompareIds[0]) ?? null
+                    : null;
+                  const compareOccB =
+                    trendCompareIds[1] && trendCompareIds[1] !== trendCompareIds[0]
+                      ? occurrenceById.get(trendCompareIds[1]) ?? null
+                      : null;
+                  const compareSelectedCount =
+                    (compareOccA ? 1 : 0) + (compareOccB ? 1 : 0);
+                  return (
+                    <>
                 <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -7761,15 +10526,64 @@ export default function App() {
                           ? '触发记录与完整事件链路 (Trigger Event Trails)'
                           : 'High Usage Trend Trigger Trails'}
                       </h2>
-                      <p className="text-[11px] text-slate-500">
-                        {isZh
-                          ? '点击触发条目可高亮对应阴影区间，点击事件标签可筛选同类事件。'
-                          : 'Select a trigger card to emphasize its shaded corridor, or click an event pill to filter the chart.'}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                        <span>
+                          {isZh
+                            ? '点击触发条目可高亮对应阴影区间，点击事件标签可筛选同类事件。'
+                            : 'Select a trigger card to emphasize its shaded corridor, or click an event pill to filter the chart.'}
+                        </span>
+                        <span className="inline-flex items-center gap-2 text-[10px] font-mono text-slate-500">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
+                            <span>{isZh ? '边框 >=80% 高置信' : '>=80% High'}</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="w-2 h-2 rounded-full bg-yellow-400 inline-block" />
+                            <span>{isZh ? '>=55% 中等' : '>=55% Med'}</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="w-2 h-2 rounded-full bg-red-500 inline-block" />
+                            <span>{isZh ? '<55% 低置信' : '<55% Low'}</span>
+                          </span>
+                        </span>
+                      </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
+                      {selectedHeatmapHour !== null && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedHeatmapHour(null)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-mono font-semibold cursor-pointer"
+                        >
+                          {isZh
+                            ? `${String(selectedHeatmapHour).padStart(2, '0')}:00 时段 ×`
+                            : `Hour ${String(selectedHeatmapHour).padStart(2, '0')}:00 ×`}
+                        </button>
+                      )}
+                      {selectedCorrCellInfo && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCorrelationCell(null)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-mono font-semibold cursor-pointer"
+                        >
+                          {isZh
+                            ? `矩阵 ${selectedCorrCellInfo.streakLabel} · ${selectedCorrCellInfo.deltaShortLabel} ×`
+                            : `Matrix ${selectedCorrCellInfo.streakLabel} · ${selectedCorrCellInfo.deltaShortLabel} ×`}
+                        </button>
+                      )}
+                      {trimmedTrailQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setTrendEventTrailQuery('')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-mono font-semibold cursor-pointer"
+                        >
+                          {isZh
+                            ? `事件链: ${trimmedTrailQuery} ×`
+                            : `Trail: ${trimmedTrailQuery} ×`}
+                        </button>
+                      )}
                       {(() => {
-                        const compoundedHighCount = trendAnalysisModel.rangeOccurrences.filter(
+                        const compoundedHighCount = visibleRangeOccurrences.filter(
                           (o) =>
                             o.wasHighBatteryImpact ?? o.curScore >= highBatteryImpactThreshold
                         ).length;
@@ -7792,16 +10606,75 @@ export default function App() {
                           </span>
                         );
                       })()}
-                      <span className="text-[11px] font-mono text-slate-500">
-                        {trendAnalysisDateRange === 'ALL'
+                      <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                        {trendAnalysisDateRange === 'ALL' &&
+                        selectedHeatmapHour === null &&
+                        selectedCorrelationCell === null &&
+                        !trimmedTrailQuery &&
+                        trendConfidenceFilter.high &&
+                        trendConfidenceFilter.medium &&
+                        trendConfidenceFilter.low &&
+                        trendStreakDurationFilter.short &&
+                        trendStreakDurationFilter.medium &&
+                        trendStreakDurationFilter.long
                           ? `${highUsageTrendOccurrences.length} ${isZh ? '条触发' : 'triggers'}`
-                          : `${trendAnalysisModel.rangeOccurrences.length}/${highUsageTrendOccurrences.length} ${isZh ? '条触发' : 'triggers'}`}
+                          : `${visibleRangeOccurrences.length}/${highUsageTrendOccurrences.length} ${isZh ? '条触发' : 'triggers'}`}
                       </span>
                       <button
                         type="button"
-                        disabled={trendAnalysisModel.rangeOccurrences.length === 0}
+                        disabled={highUsageTrendOccurrences.length < 2}
+                        onClick={() => handleOpenCompareModal(visibleRangeOccurrences)}
+                        title={
+                          highUsageTrendOccurrences.length < 2
+                            ? isZh
+                              ? '至少需要 2 条不同的 High Usage Trend 触发记录才能开启并排对比'
+                              : 'Requires at least 2 recorded occurrences to launch side-by-side comparison'
+                            : isZh
+                              ? '打开并排对比工具（对比两条不同趋势触发的事件链与分数轨迹）'
+                              : 'Open side-by-side Comparison Tool for two trend occurrences'
+                        }
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-mono transition-colors whitespace-nowrap shrink-0 ${
+                          highUsageTrendOccurrences.length < 2
+                            ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                            : compareSelectedCount === 2
+                              ? 'bg-indigo-600 hover:bg-indigo-500 border-indigo-600 text-white font-semibold cursor-pointer'
+                              : 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-800 font-semibold cursor-pointer'
+                        }`}
+                      >
+                        <GitCompareArrows className="w-3 h-3 shrink-0" />
+                        <span className="tabular-nums">
+                          {isZh
+                            ? compareSelectedCount > 0
+                              ? `对比 (${compareSelectedCount}/2)`
+                              : '并排对比'
+                            : compareSelectedCount > 0
+                              ? `Compare (${compareSelectedCount}/2)`
+                              : 'Compare'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={visibleRangeOccurrences.length === 0}
+                        onClick={() => setTrendCsvPreviewOpen(true)}
+                        title={
+                          isZh
+                            ? '下载前预览即将导出的 CSV 表格与原始内容'
+                            : 'Preview CSV rows and columns before downloading'
+                        }
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-mono transition-colors ${
+                          visibleRangeOccurrences.length === 0
+                            ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                            : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700 cursor-pointer'
+                        }`}
+                      >
+                        <Eye className="w-3 h-3 text-slate-600" />
+                        <span>{isZh ? '预览' : 'Preview'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={visibleRangeOccurrences.length === 0}
                         onClick={() =>
-                          handleExportTrendOccurrencesCsv(trendAnalysisModel.rangeOccurrences)
+                          handleExportTrendOccurrencesCsv(visibleRangeOccurrences)
                         }
                         title={
                           isZh
@@ -7809,7 +10682,7 @@ export default function App() {
                             : 'Export displayed High Usage Trend occurrences (with event trails and streak data) as CSV'
                         }
                         className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-mono transition-colors ${
-                          trendAnalysisModel.rangeOccurrences.length === 0
+                          visibleRangeOccurrences.length === 0
                             ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
                             : trendCsvExported
                               ? 'bg-emerald-50 border-emerald-300 text-emerald-700 cursor-pointer'
@@ -7830,55 +10703,366 @@ export default function App() {
                     </div>
                   </div>
 
-                  {trendAnalysisModel.rangeOccurrences.length === 0 ? (
+                  {/* Event Trail Sequence Filter Bar */}
+                  <div className="pt-2.5 border-t border-slate-100 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative flex-1 min-w-[220px]">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={trendEventTrailQuery}
+                          onChange={(e) => setTrendEventTrailQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape' && trendEventTrailQuery) {
+                              e.preventDefault();
+                              setTrendEventTrailQuery('');
+                            }
+                          }}
+                          aria-label={
+                            isZh
+                              ? '按事件序列筛选触发记录 (Event Trail Filter)'
+                              : 'Event Trail Filter: search app event sequences'
+                          }
+                          placeholder={
+                            isZh
+                              ? '按事件序列检索触发记录（如 APP_OPEN -> QUERY_SENT 或 TREND_STEP）...'
+                              : 'Filter by event trail sequence (e.g. APP_OPEN -> QUERY_SENT or TREND_STEP)...'
+                          }
+                          className="w-full rounded-md border border-slate-200 bg-slate-50/70 pl-8 pr-8 py-1.5 text-[11.5px] font-mono text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-sky-500 focus:outline-none transition-colors"
+                        />
+                        {trendEventTrailQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setTrendEventTrailQuery('')}
+                            aria-label={isZh ? '清空事件链筛选' : 'Clear event trail filter'}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10.5px] font-mono text-slate-500 tabular-nums whitespace-nowrap shrink-0">
+                        <Filter className="w-3 h-3 text-slate-400 shrink-0" />
+                        <span>
+                          {trimmedTrailQuery
+                            ? isZh
+                              ? `序列匹配 ${visibleRangeOccurrences.length}/${preTrailOccurrences.length}`
+                              : `Matched ${visibleRangeOccurrences.length}/${preTrailOccurrences.length}`
+                            : isZh
+                              ? '支持 -> 或空格分隔有序匹配'
+                              : 'Supports -> or space-ordered sequences'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {topTrailSequences.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                        <span className="text-slate-400 whitespace-nowrap shrink-0">
+                          {isZh ? '常见序列:' : 'Frequent sequences:'}
+                        </span>
+                        {topTrailSequences.map(({ seq, count }) => {
+                          const isSeqActive =
+                            trimmedTrailQuery.toUpperCase() === seq.toUpperCase();
+                          return (
+                            <button
+                              key={seq}
+                              type="button"
+                              onClick={() =>
+                                setTrendEventTrailQuery(isSeqActive ? '' : seq)
+                              }
+                              aria-pressed={isSeqActive}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                                isSeqActive
+                                  ? 'bg-sky-600 border-sky-600 text-white font-semibold'
+                                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 hover:border-slate-300 hover:text-slate-900'
+                              }`}
+                            >
+                              <span>{seq}</span>
+                              <span className={isSeqActive ? 'text-sky-100' : 'text-slate-400'}>
+                                ({count})
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Side-by-Side Comparison Selection Dock */}
+                  {compareSelectedCount > 0 && (
+                    <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 px-3 py-2 flex flex-wrap items-center justify-between gap-2.5 text-[11px] font-mono">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <GitCompareArrows className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                        <span className="font-semibold text-slate-900 whitespace-nowrap">
+                          {isZh ? '并排对比槽位' : 'Comparison Tray'}
+                        </span>
+                        <span aria-hidden="true" className="text-slate-300">
+                          ·
+                        </span>
+                        {compareOccA ? (
+                          <span className="inline-flex items-center gap-1.5 text-indigo-800 tabular-nums">
+                            <span className="font-bold">A:</span>
+                            <span>{compareOccA.timeMs}</span>
+                            <span className="text-slate-500">
+                              ({compareOccA.consecutiveIncreases}x, +{compareOccA.delta.toFixed(2)})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCompareOccurrence(compareOccA.id)}
+                              aria-label={isZh ? '移除对比槽位 A' : 'Remove Occurrence A'}
+                              className="text-slate-400 hover:text-slate-800 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">
+                            {isZh ? 'A: 请从下方列表选择' : 'A: Pick from list below'}
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={!compareOccA && !compareOccB}
+                          onClick={handleSwapCompareOccurrences}
+                          title={isZh ? '交换 A / B 槽位' : 'Swap A and B'}
+                          className="p-1 rounded border border-indigo-200 bg-white hover:bg-indigo-100 text-indigo-700 disabled:opacity-40 cursor-pointer"
+                        >
+                          <ArrowLeftRight className="w-3 h-3" />
+                        </button>
+
+                        {compareOccB ? (
+                          <span className="inline-flex items-center gap-1.5 text-rose-700 tabular-nums">
+                            <span className="font-bold">B:</span>
+                            <span>{compareOccB.timeMs}</span>
+                            <span className="text-slate-500">
+                              ({compareOccB.consecutiveIncreases}x, +{compareOccB.delta.toFixed(2)})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCompareOccurrence(compareOccB.id)}
+                              aria-label={isZh ? '移除对比槽位 B' : 'Remove Occurrence B'}
+                              className="text-slate-400 hover:text-slate-800 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">
+                            {isZh ? 'B: 再选 1 条记录以启用对比' : 'B: Pick 2nd occurrence below'}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handleClearCompareOccurrences}
+                          className="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[10.5px] cursor-pointer whitespace-nowrap"
+                        >
+                          {isZh ? '清空' : 'Clear'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!compareOccA || !compareOccB}
+                          onClick={() => setTrendCompareModalOpen(true)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                            compareOccA && compareOccB
+                              ? 'bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer'
+                              : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                          }`}
+                        >
+                          <GitCompareArrows className="w-3 h-3" />
+                          <span>{isZh ? '打开并排对比' : 'Compare Side-by-Side'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {visibleRangeOccurrences.length === 0 ? (
                     <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-5 text-center space-y-2">
                       <div className="text-xs font-medium text-slate-700">
-                        {trendAnalysisDateRange === 'ALL' || highUsageTrendOccurrences.length === 0
+                        {trimmedTrailQuery
                           ? isZh
-                            ? '当前暂无 High Usage Trend 触发记录'
-                            : 'No High Usage Trend triggers recorded yet'
-                          : isZh
-                            ? '所选时间范围内暂无 High Usage Trend 触发记录'
-                            : 'No High Usage Trend triggers recorded in the selected date range'}
+                            ? `事件链中不包含序列 "${trimmedTrailQuery}"`
+                            : `No occurrence trails match sequence "${trimmedTrailQuery}"`
+                          : selectedHeatmapHour !== null || selectedCorrelationCell !== null
+                            ? isZh
+                              ? '当前所选热力图网格或时段内暂无匹配的触发记录'
+                              : 'No matching triggers for the selected heatmap cell or hour filter'
+                            : (!trendConfidenceFilter.high ||
+                                  !trendConfidenceFilter.medium ||
+                                  !trendConfidenceFilter.low ||
+                                  !trendStreakDurationFilter.short ||
+                                  !trendStreakDurationFilter.medium ||
+                                  !trendStreakDurationFilter.long) &&
+                                trendAnalysisModel.dateRangeOccurrenceCount > 0
+                              ? isZh
+                                ? '当前筛选条件下暂无匹配的触发记录'
+                                : 'No High Usage Trend triggers match the active filters'
+                              : trendAnalysisDateRange === 'ALL' || highUsageTrendOccurrences.length === 0
+                                ? isZh
+                                  ? '当前暂无 High Usage Trend 触发记录'
+                                  : 'No High Usage Trend triggers recorded yet'
+                                : isZh
+                                  ? '所选时间范围内暂无 High Usage Trend 触发记录'
+                                  : 'No High Usage Trend triggers recorded in the selected date range'}
                       </div>
                       <p className="text-[11px] text-slate-500">
-                        {trendAnalysisDateRange !== 'ALL' && highUsageTrendOccurrences.length > 0
+                        {trimmedTrailQuery
                           ? isZh
-                            ? '尝试将图表右上角时间范围切换为更长窗口（如 All Time）查看历史触发。'
-                            : 'Try expanding the date-range selector above (e.g. All Time) to inspect earlier triggers.'
-                          : isZh
-                            ? '点击上方「模拟 5m 趋势触发」或在模拟器连续发送提问，即可在时间线上叠加触发标记与事件链路。'
-                            : 'Click "Simulate 5m Trend" above or send consecutive queries in the simulator to overlay triggers onto the timeline.'}
+                            ? '可尝试简化关键词（如仅输入单一事件名或用 -> 连接两个关键事件），或点击下方按钮清空序列过滤。'
+                            : 'Try shortening the sequence query (e.g. a single event or A -> B) or clear the Event Trail Filter below.'
+                          : selectedHeatmapHour !== null || selectedCorrelationCell !== null
+                            ? isZh
+                              ? '点击下方按钮清除热力图选中条件，恢复查看触发记录。'
+                              : 'Clear the active heatmap selection below to view all triggers in range.'
+                            : (!trendConfidenceFilter.high ||
+                                  !trendConfidenceFilter.medium ||
+                                  !trendConfidenceFilter.low ||
+                                  !trendStreakDurationFilter.short ||
+                                  !trendStreakDurationFilter.medium ||
+                                  !trendStreakDurationFilter.long) &&
+                                trendAnalysisModel.dateRangeOccurrenceCount > 0
+                              ? isZh
+                                ? `当前时间范围内共有 ${trendAnalysisModel.dateRangeOccurrenceCount} 条记录被置信度或持续时长筛选器隐藏，可点击下方按钮恢复显示。`
+                                : `${trendAnalysisModel.dateRangeOccurrenceCount} trigger${trendAnalysisModel.dateRangeOccurrenceCount === 1 ? '' : 's'} hidden by active Confidence or Streak Duration filters.`
+                              : trendAnalysisDateRange !== 'ALL' && highUsageTrendOccurrences.length > 0
+                                ? isZh
+                                  ? '尝试将图表右上角时间范围切换为更长窗口（如 All Time）查看历史触发。'
+                                  : 'Try expanding the date-range selector above (e.g. All Time) to inspect earlier triggers.'
+                                : isZh
+                                  ? '点击上方「模拟 5m 趋势触发」或在模拟器连续发送提问，即可在时间线上叠加触发标记与事件链路。'
+                                  : 'Click "Simulate 5m Trend" above or send consecutive queries in the simulator to overlay triggers onto the timeline.'}
                       </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {trimmedTrailQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setTrendEventTrailQuery('')}
+                            className="px-3 py-1 rounded bg-sky-700 hover:bg-sky-600 text-white text-[11px] font-mono cursor-pointer"
+                          >
+                            {isZh ? '清空事件链筛选' : 'Clear Event Trail Filter'}
+                          </button>
+                        )}
+                        {selectedHeatmapHour !== null && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedHeatmapHour(null)}
+                            className="px-3 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-mono cursor-pointer"
+                          >
+                            {isZh ? '显示全部时段' : 'Show All Hours'}
+                          </button>
+                        )}
+                        {selectedCorrelationCell !== null && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedCorrelationCell(null)}
+                            className="px-3 py-1 rounded bg-amber-700 hover:bg-amber-600 text-white text-[11px] font-mono cursor-pointer"
+                          >
+                            {isZh ? '清除矩阵组合筛选' : 'Clear Matrix Cell Filter'}
+                          </button>
+                        )}
+                        {(!trendConfidenceFilter.high ||
+                          !trendConfidenceFilter.medium ||
+                          !trendConfidenceFilter.low) &&
+                          trendAnalysisModel.dateRangeOccurrenceCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTrendConfidenceFilter({ high: true, medium: true, low: true })
+                              }
+                              className="px-3 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-mono cursor-pointer"
+                            >
+                              {isZh ? '重置置信度筛选' : 'Show All Confidence Levels'}
+                            </button>
+                          )}
+                        {(!trendStreakDurationFilter.short ||
+                          !trendStreakDurationFilter.medium ||
+                          !trendStreakDurationFilter.long) &&
+                          trendAnalysisModel.dateRangeOccurrenceCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTrendStreakDurationFilter({
+                                  short: true,
+                                  medium: true,
+                                  long: true,
+                                })
+                              }
+                              className="px-3 py-1 rounded bg-indigo-700 hover:bg-indigo-600 text-white text-[11px] font-mono cursor-pointer"
+                            >
+                              {isZh ? '重置持续时长筛选' : 'Show All Durations'}
+                            </button>
+                          )}
+                      </div>
                     </div>
                   ) : (
                     <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                      {trendAnalysisModel.rangeOccurrences.map((occ) => {
+                      {visibleRangeOccurrences.map((occ) => {
                         const isSelected = selectedTrendTriggerId === occ.id;
+                        const compareSlot =
+                          compareOccA?.id === occ.id
+                            ? 'A'
+                            : compareOccB?.id === occ.id
+                              ? 'B'
+                              : null;
                         const isHighRangeStress =
                           occ.wasHighBatteryImpact ?? occ.curScore >= highBatteryImpactThreshold;
                         const highThresholdLabel =
                           occ.highBatteryThresholdAtTrigger ?? highBatteryImpactThreshold;
+                        const confidenceLevel =
+                          occ.triggerConfidencePct >= 80
+                            ? 'high'
+                            : occ.triggerConfidencePct >= 55
+                              ? 'medium'
+                              : 'low';
+                        const confidenceBorderClasses =
+                          confidenceLevel === 'high'
+                            ? isSelected
+                              ? 'border-emerald-600 border-l-emerald-600 ring-2 ring-emerald-400/50 shadow-sm'
+                              : 'border-emerald-500 border-l-emerald-600 hover:border-emerald-600'
+                            : confidenceLevel === 'medium'
+                              ? isSelected
+                                ? 'border-yellow-500 border-l-yellow-500 ring-2 ring-yellow-400/55 shadow-sm'
+                                : 'border-yellow-400 border-l-yellow-500 hover:border-yellow-500'
+                              : isSelected
+                                ? 'border-red-600 border-l-red-600 ring-2 ring-red-400/50 shadow-sm'
+                                : 'border-red-500 border-l-red-600 hover:border-red-600';
+                        const cardSurfaceClasses = isHighRangeStress
+                          ? isSelected
+                            ? 'bg-gradient-to-r from-amber-50 via-orange-50/90 to-rose-50/85'
+                            : 'bg-gradient-to-r from-amber-50/75 via-orange-50/45 to-rose-50/35'
+                          : isSelected
+                            ? 'bg-rose-50/60'
+                            : 'bg-slate-50/60 hover:bg-slate-50';
                         return (
                           <div
                             key={occ.id}
                             onClick={() =>
                               setSelectedTrendTriggerId((prev) => (prev === occ.id ? null : occ.id))
                             }
-                            className={`rounded-lg border p-3 space-y-2 cursor-pointer transition-colors ${
-                              isHighRangeStress
-                                ? isSelected
-                                  ? 'border-amber-500 bg-gradient-to-r from-amber-50 via-orange-50/85 to-rose-50/85 ring-1 ring-amber-400/60'
-                                  : 'border-amber-300 bg-gradient-to-r from-amber-50/75 via-orange-50/45 to-rose-50/35 hover:border-amber-400'
-                                : isSelected
-                                  ? 'border-rose-400 bg-rose-50/70'
-                                  : 'border-slate-200 bg-slate-50/60 hover:bg-slate-50'
-                            }`}
+                            className={`rounded-lg border border-l-4 p-3 space-y-2 cursor-pointer transition-colors ${confidenceBorderClasses} ${cardSurfaceClasses}`}
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-semibold">
                                   {occ.consecutiveIncreases}x &gt;= {occ.thresholdAtTrigger}x
+                                </span>
+                                <span
+                                  title={
+                                    isZh
+                                      ? `连升持续时长 (Streak Duration): 从起点 (${occ.streakStartTimeMs}) 到触发告警 (${occ.timeMs}) 共耗时 ${formatStreakDuration(occ.streakDurationMs)}`
+                                      : `Streak Duration: ${formatStreakDuration(occ.streakDurationMs)} elapsed from streak start (${occ.streakStartTimeMs}) to trigger (${occ.timeMs})`
+                                  }
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-semibold tabular-nums"
+                                >
+                                  <Clock className="w-3 h-3 text-indigo-600 shrink-0" />
+                                  <span>
+                                    {isZh
+                                      ? `持续时长 ${formatStreakDuration(occ.streakDurationMs)}`
+                                      : `Streak Duration: ${formatStreakDuration(occ.streakDurationMs)}`}
+                                  </span>
                                 </span>
                                 {isHighRangeStress && (
                                   <span
@@ -7904,18 +11088,53 @@ export default function App() {
                                 >
                                   {occ.startScore} -&gt; {occ.curScore} (+{occ.delta.toFixed(2)} pts)
                                 </span>
-                                <span className="text-slate-500">
-                                  {occ.windowSec}s · {occ.timeMs}
-                                </span>
+                                <span className="text-slate-500">{occ.timeMs}</span>
                               </div>
-                              {occ.scores.length > 0 && (
-                                <TrendScoreSparkline
-                                  points={occ.scores}
-                                  compact
-                                  active={isSelected}
-                                  isZh={isZh}
-                                />
-                              )}
+                              <div className="flex items-center gap-2 shrink-0">
+                                {occ.scores.length > 0 && (
+                                  <TrendScoreSparkline
+                                    points={occ.scores}
+                                    compact
+                                    active={isSelected}
+                                    isZh={isZh}
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleCompareOccurrence(occ.id);
+                                  }}
+                                  aria-pressed={compareSlot !== null}
+                                  title={
+                                    compareSlot
+                                      ? isZh
+                                        ? `已选为对比项 ${compareSlot}（点击取消选中）`
+                                        : `Selected as Occurrence ${compareSlot} (click to remove)`
+                                      : isZh
+                                        ? '加入并排对比槽位'
+                                        : 'Select for side-by-side comparison'
+                                  }
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                    compareSlot === 'A'
+                                      ? 'bg-indigo-600 border-indigo-600 text-white'
+                                      : compareSlot === 'B'
+                                        ? 'bg-rose-600 border-rose-600 text-white'
+                                        : 'bg-white border-slate-200 text-slate-600 hover:border-indigo-400 hover:text-indigo-700'
+                                  }`}
+                                >
+                                  <GitCompareArrows className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    {compareSlot
+                                      ? isZh
+                                        ? `对比项 ${compareSlot}`
+                                        : `Compare ${compareSlot}`
+                                      : isZh
+                                        ? '加入对比'
+                                        : 'Compare'}
+                                  </span>
+                                </button>
+                              </div>
                             </div>
 
                             <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono">
@@ -7930,8 +11149,8 @@ export default function App() {
                                     occ.triggerConfidencePct >= 80
                                       ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
                                       : occ.triggerConfidencePct >= 55
-                                        ? 'bg-sky-100 text-sky-800 border-sky-300'
-                                        : 'bg-slate-100 text-slate-700 border-slate-300'
+                                        ? 'bg-yellow-100 text-yellow-800 border-yellow-300'
+                                        : 'bg-red-100 text-red-800 border-red-300'
                                   }`}
                                 >
                                   <ShieldCheck className="w-3 h-3 shrink-0" />
@@ -7952,15 +11171,15 @@ export default function App() {
                                   occ.triggerConfidencePct >= 80
                                     ? 'text-emerald-700'
                                     : occ.triggerConfidencePct >= 55
-                                      ? 'text-sky-700'
-                                      : 'text-slate-500'
+                                      ? 'text-yellow-700'
+                                      : 'text-red-700'
                                 }`}
                               >
                                 {occ.triggerConfidencePct >= 80
                                   ? isZh ? '高真阳性概率' : 'High True-Positive Likelihood'
                                   : occ.triggerConfidencePct >= 55
                                     ? isZh ? '中等真阳性概率' : 'Moderate Likelihood'
-                                    : isZh ? '低密度稀疏触发' : 'Sparse Window'}
+                                    : isZh ? '低密度 · 疑似误报' : 'Low Confidence · Possible False Positive'}
                               </span>
                             </div>
 
@@ -7968,32 +11187,1114 @@ export default function App() {
                               <span className="text-[10px] font-mono text-slate-500">
                                 {isZh ? '关联事件链:' : 'Event Trail:'}
                               </span>
-                              {occ.events.map((ev, evIdx) => (
-                                <button
-                                  key={`${occ.id}-ev-${evIdx}`}
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setTrendAnalysisEventFilter((prev) =>
-                                      prev === ev ? 'ALL' : ev
-                                    );
-                                  }}
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors cursor-pointer ${
-                                    trendAnalysisEventFilter === ev
-                                      ? 'bg-sky-600 text-white border-sky-600'
-                                      : 'bg-white text-slate-700 border-slate-200 hover:border-sky-400'
-                                  }`}
-                                >
-                                  {ev}
-                                </button>
-                              ))}
+                              {occ.events.map((ev, evIdx) => {
+                                const matchesTrailSearch =
+                                  trailQueryTokens.length > 0 &&
+                                  trailQueryTokens.some((tok) => ev.toUpperCase().includes(tok));
+                                return (
+                                  <button
+                                    key={`${occ.id}-ev-${evIdx}`}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setTrendAnalysisEventFilter((prev) =>
+                                        prev === ev ? 'ALL' : ev
+                                      );
+                                    }}
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors cursor-pointer ${
+                                      trendAnalysisEventFilter === ev
+                                        ? 'bg-sky-600 text-white border-sky-600'
+                                        : matchesTrailSearch
+                                          ? 'bg-amber-100 text-amber-950 border-amber-400 font-bold'
+                                          : 'bg-white text-slate-700 border-slate-200 hover:border-sky-400'
+                                    }`}
+                                  >
+                                    {ev}
+                                  </button>
+                                );
+                              })}
                             </div>
+
+                            {/* Investigation Note (Persisted in state & localStorage) */}
+                            {editingTrendNoteId === occ.id ? (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="pt-2 border-t border-slate-200/80 space-y-1.5"
+                              >
+                                <textarea
+                                  rows={2}
+                                  maxLength={400}
+                                  autoFocus
+                                  value={trendNoteDraft}
+                                  onChange={(e) => setTrendNoteDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleSaveTrendOccurrenceNote(occ.id);
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      handleCancelTrendNoteEdit();
+                                    }
+                                  }}
+                                  placeholder={
+                                    isZh
+                                      ? '添加自定义排查备注（如根因分析、会话环境或后续处理建议）...'
+                                      : 'Add custom investigation note (root cause, device state, or follow-up findings)...'
+                                  }
+                                  className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11.5px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-500"
+                                />
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                                  <span className="text-slate-500 tabular-nums">
+                                    {trendNoteDraft.length}/400 ·{' '}
+                                    {isZh ? 'Ctrl+Enter 保存 · Esc 取消' : 'Ctrl+Enter to save · Esc to cancel'}
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    {occ.note && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteTrendOccurrenceNote(occ.id)}
+                                        className="px-2 py-1 rounded border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-semibold cursor-pointer"
+                                      >
+                                        {isZh ? '删除备注' : 'Delete'}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={handleCancelTrendNoteEdit}
+                                      className="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 cursor-pointer"
+                                    >
+                                      {isZh ? '取消' : 'Cancel'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSaveTrendOccurrenceNote(occ.id)}
+                                      className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white font-semibold cursor-pointer"
+                                    >
+                                      {isZh ? '保存备注' : 'Save Note'}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : occ.note ? (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="pt-2 border-t border-slate-200/80 space-y-1 cursor-default"
+                              >
+                                <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-500">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <StickyNote className="w-3 h-3 text-amber-600 shrink-0" />
+                                    <span className="font-semibold text-slate-700">
+                                      {isZh ? '调查备注' : 'Review Note'}
+                                    </span>
+                                    {occ.noteUpdatedAtMs && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="tabular-nums">
+                                          {formatFullTimestampMs(new Date(occ.noteUpdatedAtMs))}
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
+                                  <div className="inline-flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartEditTrendNote(occ.id, occ.note)}
+                                      className="text-slate-600 hover:text-slate-900 font-semibold cursor-pointer"
+                                    >
+                                      {isZh ? '编辑' : 'Edit'}
+                                    </button>
+                                    <span aria-hidden="true" className="text-slate-300">
+                                      /
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteTrendOccurrenceNote(occ.id)}
+                                      className="text-red-600 hover:text-red-800 font-semibold cursor-pointer"
+                                    >
+                                      {isZh ? '删除' : 'Remove'}
+                                    </button>
+                                  </div>
+                                </div>
+                                <p className="text-[11.5px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
+                                  {occ.note}
+                                </p>
+                              </div>
+                            ) : (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="pt-1.5 border-t border-slate-200/60 flex items-center justify-between gap-2 text-[10px] font-mono text-slate-500"
+                              >
+                                <span>
+                                  {occ.sessionTag} · {occ.windowSec}s
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditTrendNote(occ.id)}
+                                  className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 font-semibold cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3 shrink-0" />
+                                  <span>{isZh ? '添加调查备注' : 'Add Note'}</span>
+                                </button>
+                              </div>
+                            )}
                           </div>
                         );
                       })}
                     </div>
                   )}
                 </div>
+                {trendCsvPreviewOpen && (() => {
+                  const previewPayload =
+                    buildTrendOccurrencesCsvPayload(visibleRangeOccurrences);
+                  const triggerConfidenceColIdx =
+                    previewPayload.headers.indexOf('Trigger Confidence');
+                  return (
+                    <div
+                      role="dialog"
+                      aria-modal="true"
+                      aria-labelledby="trend-csv-preview-title"
+                      onClick={() => setTrendCsvPreviewOpen(false)}
+                      className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+                    >
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="w-full max-w-5xl rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden flex flex-col max-h-[85vh]"
+                      >
+                        {/* Modal Header */}
+                        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50">
+                          <div className="min-w-0">
+                            <h3
+                              id="trend-csv-preview-title"
+                              className="text-sm font-bold text-slate-900"
+                            >
+                              {isZh
+                                ? 'High Usage Trend CSV 导出预览'
+                                : 'CSV Export Preview'}
+                            </h3>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                              <span className="truncate">{previewPayload.filename}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {previewPayload.rows.length}{' '}
+                                {isZh
+                                  ? '行数据'
+                                  : `row${previewPayload.rows.length === 1 ? '' : 's'}`}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {previewPayload.headers.length}{' '}
+                                {isZh ? '列字段' : 'columns'}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/80 text-[11px] font-mono">
+                              <button
+                                type="button"
+                                onClick={() => setTrendCsvPreviewViewMode('table')}
+                                className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                                  trendCsvPreviewViewMode === 'table'
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {isZh ? '表格视图' : 'Table View'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setTrendCsvPreviewViewMode('raw')}
+                                className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                                  trendCsvPreviewViewMode === 'raw'
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {isZh ? '原始 CSV' : 'Raw CSV'}
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setTrendCsvPreviewOpen(false)}
+                              aria-label={isZh ? '关闭预览弹窗' : 'Close preview modal'}
+                              className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Modal Body */}
+                        <div className="p-4 overflow-hidden flex-1 min-h-0 flex flex-col">
+                          {previewPayload.rows.length === 0 ? (
+                            <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-8 text-center text-xs text-slate-500">
+                              {isZh
+                                ? '当前筛选条件下没有可预览的触发记录。'
+                                : 'No High Usage Trend occurrences match the active filter.'}
+                            </div>
+                          ) : trendCsvPreviewViewMode === 'table' ? (
+                            <div className="overflow-auto border border-slate-200 rounded-lg max-h-[54vh]">
+                              <table className="w-full text-left border-collapse text-[11px] font-mono">
+                                <thead className="sticky top-0 bg-slate-100 border-b border-slate-200 text-slate-700 z-10">
+                                  <tr>
+                                    <th className="py-2 px-2.5 font-semibold text-right whitespace-nowrap border-r border-slate-200">
+                                      #
+                                    </th>
+                                    {previewPayload.headers.map((header) => (
+                                      <th
+                                        key={header}
+                                        className="py-2 px-2.5 font-semibold whitespace-nowrap border-r border-slate-200 last:border-r-0"
+                                      >
+                                        {header}
+                                      </th>
+                                    ))}
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {previewPayload.rows.map((row, rowIdx) => (
+                                    <tr key={row[0] || rowIdx} className="hover:bg-slate-50">
+                                      <td className="py-1.5 px-2.5 text-right text-slate-400 tabular-nums border-r border-slate-100">
+                                        {rowIdx + 1}
+                                      </td>
+                                      {row.map((cell, cellIdx) => {
+                                        const isConfidenceCol =
+                                          cellIdx === triggerConfidenceColIdx;
+                                        return (
+                                          <td
+                                            key={`${rowIdx}-${cellIdx}`}
+                                            className={`py-1.5 px-2.5 tabular-nums whitespace-nowrap max-w-[280px] truncate border-r border-slate-100 last:border-r-0 ${
+                                              isConfidenceCol
+                                                ? 'font-semibold text-slate-900'
+                                                : 'text-slate-700'
+                                            }`}
+                                            title={cell}
+                                          >
+                                            {cell || '—'}
+                                          </td>
+                                        );
+                                      })}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          ) : (
+                            <div className="space-y-2 flex flex-col min-h-0">
+                              <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
+                                <span>
+                                  {isZh
+                                    ? 'UTF-8 CSV 原始文本（RFC-4180 转义）'
+                                    : 'UTF-8 CSV text (RFC-4180 escaped)'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyRawTrendCsv(previewPayload.csvRawText)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"
+                                >
+                                  {trendCsvPreviewCopied ? (
+                                    <Check className="w-3 h-3 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3 h-3 text-slate-500" />
+                                  )}
+                                  <span>
+                                    {trendCsvPreviewCopied
+                                      ? isZh ? '已复制 CSV' : 'Copied CSV'
+                                      : isZh ? '复制原始 CSV' : 'Copy Raw CSV'}
+                                  </span>
+                                </button>
+                              </div>
+                              <pre className="overflow-auto max-h-[50vh] rounded-lg bg-slate-950 text-slate-100 p-3.5 text-[11px] font-mono leading-relaxed whitespace-pre">
+                                {previewPayload.csvRawText}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Modal Footer */}
+                        <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {isZh
+                              ? `UTF-8 BOM · 包含 Trigger Confidence、时间链与调查备注`
+                              : `UTF-8 BOM · Includes Trigger Confidence, event trails & review notes`}
+                            {selectedHeatmapHour !== null &&
+                              ` · ${isZh ? '时段' : 'Hour'} ${String(
+                                selectedHeatmapHour
+                              ).padStart(2, '0')}:00`}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setTrendCsvPreviewOpen(false)}
+                              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors cursor-pointer"
+                            >
+                              {isZh ? '关闭' : 'Close'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={visibleRangeOccurrences.length === 0}
+                              onClick={() => {
+                                handleExportTrendOccurrencesCsv(
+                                  visibleRangeOccurrences
+                                );
+                                setTrendCsvPreviewOpen(false);
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-medium transition-colors cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>{isZh ? '确认下载 CSV' : 'Download CSV'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+                {trendCompareModalOpen &&
+                  compareOccA &&
+                  compareOccB &&
+                  (() => {
+                    const chartRows = buildTrendComparisonChartData(
+                      compareOccA,
+                      compareOccB,
+                      trendCompareChartAxis
+                    );
+                    const trailDiff = computeEventTrailComparison(
+                      compareOccA.events,
+                      compareOccB.events
+                    );
+                    const trajA = normalizeOccurrenceTrajectory(compareOccA);
+                    const trajB = normalizeOccurrenceTrajectory(compareOccB);
+                    const deltaDiff =
+                      Math.round((compareOccB.delta - compareOccA.delta) * 100) / 100;
+                    const curScoreDiff =
+                      Math.round((compareOccB.curScore - compareOccA.curScore) * 100) / 100;
+                    const streakDiff =
+                      compareOccB.consecutiveIncreases - compareOccA.consecutiveIncreases;
+                    const durationDiffMs =
+                      compareOccB.streakDurationMs - compareOccA.streakDurationMs;
+                    const confidenceDiffPct =
+                      compareOccB.triggerConfidencePct - compareOccA.triggerConfidencePct;
+                    const timeGapMs = Math.abs(
+                      compareOccB.triggeredAtMs - compareOccA.triggeredAtMs
+                    );
+                    const formatSignedNumber = (val: number, decimals = 2) =>
+                      `${val > 0 ? '+' : ''}${val.toFixed(decimals)}`;
+                    const formatOccurrenceOption = (
+                      occ: HighUsageTrendOccurrence,
+                      idx: number
+                    ) =>
+                      `#${idx + 1} · ${occ.timeMs} · ${occ.consecutiveIncreases}x (+${occ.delta.toFixed(
+                        2
+                      )} pts, ${occ.triggerConfidencePct}%)`;
+
+                    const renderComparisonColumn = (
+                      occ: HighUsageTrendOccurrence,
+                      traj: TrendSpikePoint[],
+                      slotLabel: 'A' | 'B'
+                    ) => {
+                      const isSlotA = slotLabel === 'A';
+                      const isHighImpact =
+                        occ.wasHighBatteryImpact ?? occ.curScore >= highBatteryImpactThreshold;
+                      const confidenceLabel =
+                        occ.triggerConfidencePct >= 80
+                          ? isZh
+                            ? '高置信度'
+                            : 'High Confidence'
+                          : occ.triggerConfidencePct >= 55
+                            ? isZh
+                              ? '中等置信度'
+                              : 'Medium Confidence'
+                            : isZh
+                              ? '低置信度'
+                              : 'Low Confidence';
+                      return (
+                        <div className="rounded-lg border border-slate-200 bg-white overflow-hidden flex flex-col">
+                          {/* Column Header */}
+                          <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/80 space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold text-white shrink-0 ${
+                                    isSlotA ? 'bg-indigo-600' : 'bg-rose-600'
+                                  }`}
+                                >
+                                  {isZh ? `触发 ${slotLabel}` : `Occurrence ${slotLabel}`}
+                                </span>
+                                <span className="text-xs font-mono font-bold text-slate-900 tabular-nums truncate">
+                                  {occ.timeMs}
+                                </span>
+                              </div>
+                              <span
+                                className={`text-[11px] font-mono font-semibold tabular-nums ${
+                                  occ.triggerConfidencePct >= 80
+                                    ? 'text-emerald-700'
+                                    : occ.triggerConfidencePct >= 55
+                                      ? 'text-amber-700'
+                                      : 'text-red-700'
+                                }`}
+                              >
+                                {occ.triggerConfidencePct}% · {confidenceLabel}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono text-slate-600 tabular-nums">
+                              <span>
+                                {occ.startScore} -&gt; {occ.curScore} (+{occ.delta.toFixed(2)} pts)
+                              </span>
+                              <span aria-hidden="true" className="text-slate-300">
+                                ·
+                              </span>
+                              <span>
+                                {occ.consecutiveIncreases}x {isZh ? '连升' : 'streak'}
+                              </span>
+                              <span aria-hidden="true" className="text-slate-300">
+                                ·
+                              </span>
+                              <span>{formatStreakDuration(occ.streakDurationMs)}</span>
+                              <span aria-hidden="true" className="text-slate-300">
+                                ·
+                              </span>
+                              <span>{occ.sessionTag}</span>
+                              {isHighImpact && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">
+                                    ·
+                                  </span>
+                                  <span className="font-semibold text-amber-700">
+                                    {isZh ? 'HIGH 负载' : 'High Battery Impact'}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Score Trajectory Step Table */}
+                          <div className="px-4 py-3 border-b border-slate-200 space-y-2">
+                            <div className="flex items-center justify-between text-[11px] font-mono">
+                              <span className="font-bold text-slate-800">
+                                {isZh ? '分数轨迹序列 (Score Trajectory)' : 'Score Trajectory'}
+                              </span>
+                              <span className="text-slate-500 tabular-nums">
+                                {traj.length} {isZh ? '个采样点' : 'samples'}
+                              </span>
+                            </div>
+                            <div className="border border-slate-200 rounded-md overflow-hidden">
+                              <table className="w-full text-left border-collapse text-[11px] font-mono">
+                                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                                  <tr>
+                                    <th className="py-1.5 px-2.5 font-semibold w-10">#</th>
+                                    <th className="py-1.5 px-2.5 font-semibold">
+                                      {isZh ? '时刻' : 'Time'}
+                                    </th>
+                                    <th className="py-1.5 px-2.5 font-semibold">
+                                      {isZh ? '事件' : 'Event'}
+                                    </th>
+                                    <th className="py-1.5 px-2.5 font-semibold text-right">
+                                      {isZh ? '得分' : 'Score'}
+                                    </th>
+                                    <th className="py-1.5 px-2.5 font-semibold text-right">
+                                      Δ
+                                    </th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {traj.map((pt, idx) => {
+                                    const stepDiff =
+                                      idx > 0
+                                        ? Math.round((pt.score - traj[idx - 1].score) * 100) / 100
+                                        : null;
+                                    return (
+                                      <tr key={`${occ.id}-pt-${idx}`} className="hover:bg-slate-50">
+                                        <td className="py-1.5 px-2.5 text-slate-400 tabular-nums">
+                                          {idx + 1}
+                                        </td>
+                                        <td className="py-1.5 px-2.5 text-slate-600 tabular-nums whitespace-nowrap">
+                                          {pt.time}
+                                        </td>
+                                        <td className="py-1.5 px-2.5 text-slate-900 font-semibold truncate max-w-[140px]">
+                                          {pt.event}
+                                        </td>
+                                        <td className="py-1.5 px-2.5 text-right font-bold text-slate-900 tabular-nums">
+                                          {pt.score.toFixed(2)}
+                                        </td>
+                                        <td
+                                          className={`py-1.5 px-2.5 text-right tabular-nums whitespace-nowrap ${
+                                            stepDiff === null
+                                              ? 'text-slate-400'
+                                              : stepDiff > 0
+                                                ? isSlotA
+                                                  ? 'text-indigo-700 font-semibold'
+                                                  : 'text-rose-700 font-semibold'
+                                                : 'text-slate-500'
+                                          }`}
+                                        >
+                                          {stepDiff === null
+                                            ? '—'
+                                            : `${stepDiff > 0 ? '+' : ''}${stepDiff.toFixed(2)}`}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+
+                          {/* Ordered Event Trail Breakdown */}
+                          <div className="px-4 py-3 space-y-2 flex-1">
+                            <div className="flex items-center justify-between text-[11px] font-mono">
+                              <span className="font-bold text-slate-800">
+                                {isZh ? '有序事件链路 (Event Trail)' : 'Ordered Event Trail'}
+                              </span>
+                              <span className="text-slate-500 tabular-nums">
+                                {occ.events.length} {isZh ? '步事件' : 'events'}
+                              </span>
+                            </div>
+
+                            {occ.events.length === 0 ? (
+                              <div className="text-[11px] font-mono text-slate-400 py-2">
+                                {isZh ? '无事件链记录' : 'No events captured in trail'}
+                              </div>
+                            ) : (
+                              <ol className="divide-y divide-slate-100 border border-slate-200 rounded-md overflow-hidden">
+                                {occ.events.map((ev, evIdx) => {
+                                  const isShared = trailDiff.sharedSet.has(ev);
+                                  const samePosMatch =
+                                    (isSlotA ? compareOccB.events[evIdx] : compareOccA.events[evIdx]) ===
+                                    ev;
+                                  return (
+                                    <li
+                                      key={`${occ.id}-cmp-ev-${evIdx}`}
+                                      className={`px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-mono ${
+                                        samePosMatch
+                                          ? 'bg-emerald-50/60'
+                                          : isShared
+                                            ? 'bg-slate-50/70'
+                                            : 'bg-white'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className="text-slate-400 tabular-nums shrink-0">
+                                          {String(evIdx + 1).padStart(2, '0')}
+                                        </span>
+                                        <span className="font-semibold text-slate-900 truncate">
+                                          {ev}
+                                        </span>
+                                      </div>
+                                      <span
+                                        className={`text-[10px] whitespace-nowrap shrink-0 ${
+                                          samePosMatch
+                                            ? 'text-emerald-700 font-semibold'
+                                            : isShared
+                                              ? 'text-slate-500'
+                                              : isSlotA
+                                                ? 'text-indigo-700 font-semibold'
+                                                : 'text-rose-700 font-semibold'
+                                        }`}
+                                      >
+                                        {samePosMatch
+                                          ? isZh
+                                            ? '同位一致'
+                                            : 'Exact step match'
+                                          : isShared
+                                            ? isZh
+                                              ? '双方共有'
+                                              : 'Shared'
+                                            : isSlotA
+                                              ? isZh
+                                                ? '仅 A 出现'
+                                                : 'Only in A'
+                                              : isZh
+                                                ? '仅 B 出现'
+                                                : 'Only in B'}
+                                      </span>
+                                    </li>
+                                  );
+                                })}
+                              </ol>
+                            )}
+
+                            {occ.note && (
+                              <div className="pt-2 text-[11px] text-slate-700">
+                                <span className="font-mono font-semibold text-slate-500">
+                                  {isZh ? '调查备注: ' : 'Note: '}
+                                </span>
+                                <span>{occ.note}</span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    };
+
+                    return (
+                      <div
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="trend-compare-modal-title"
+                        onClick={() => setTrendCompareModalOpen(false)}
+                        className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+                      >
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="w-full max-w-6xl rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden flex flex-col max-h-[90vh]"
+                        >
+                          {/* Modal Header */}
+                          <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <h3
+                                  id="trend-compare-modal-title"
+                                  className="text-sm font-bold text-slate-900"
+                                >
+                                  {isZh
+                                    ? 'High Usage Trend 并排对比分析 (Comparison Tool)'
+                                    : 'Side-by-Side Trend Occurrence Comparison'}
+                                </h3>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                                  <span>
+                                    {isZh
+                                      ? `事件集合相似度 ${trailDiff.similarityPct}%`
+                                      : `Event similarity ${trailDiff.similarityPct}%`}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {isZh
+                                      ? `同位步骤匹配 ${trailDiff.alignedMatches}/${trailDiff.commonLen}`
+                                      : `Step alignment ${trailDiff.alignedMatches}/${trailDiff.commonLen}`}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {isZh
+                                      ? `触发时间间隔 ${formatStreakDuration(timeGapMs)}`
+                                      : `Time gap ${formatStreakDuration(timeGapMs)}`}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => setTrendCompareModalOpen(false)}
+                                aria-label={
+                                  isZh ? '关闭并排对比弹窗' : 'Close comparison modal'
+                                }
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+
+                            {/* Occurrence A / B Selector Controls */}
+                            <div className="grid grid-cols-1 md:grid-cols-[1fr_auto_1fr] items-center gap-2">
+                              <label className="flex items-center gap-2 text-[11px] font-mono min-w-0">
+                                <span className="px-2 py-1 rounded bg-indigo-600 text-white font-bold shrink-0">
+                                  A
+                                </span>
+                                <select
+                                  aria-label={isZh ? '选择对比触发记录 A' : 'Select Occurrence A'}
+                                  value={compareOccA.id}
+                                  onChange={(e) =>
+                                    setTrendCompareIds([e.target.value, compareOccB.id])
+                                  }
+                                  className="w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                >
+                                  {highUsageTrendOccurrences.map((item, idx) => (
+                                    <option
+                                      key={`cmp-opt-a-${item.id}`}
+                                      value={item.id}
+                                      disabled={item.id === compareOccB.id}
+                                    >
+                                      {formatOccurrenceOption(item, idx)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+
+                              <button
+                                type="button"
+                                onClick={handleSwapCompareOccurrences}
+                                title={isZh ? '互换 A 与 B 的位置' : 'Swap Occurrence A and B'}
+                                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-mono font-semibold text-slate-700 cursor-pointer whitespace-nowrap"
+                              >
+                                <ArrowLeftRight className="w-3.5 h-3.5 text-slate-600" />
+                                <span className="md:hidden">{isZh ? '互换 A/B' : 'Swap'}</span>
+                              </button>
+
+                              <label className="flex items-center gap-2 text-[11px] font-mono min-w-0">
+                                <span className="px-2 py-1 rounded bg-rose-600 text-white font-bold shrink-0">
+                                  B
+                                </span>
+                                <select
+                                  aria-label={isZh ? '选择对比触发记录 B' : 'Select Occurrence B'}
+                                  value={compareOccB.id}
+                                  onChange={(e) =>
+                                    setTrendCompareIds([compareOccA.id, e.target.value])
+                                  }
+                                  className="w-full min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-900 focus:border-rose-500 focus:outline-none"
+                                >
+                                  {highUsageTrendOccurrences.map((item, idx) => (
+                                    <option
+                                      key={`cmp-opt-b-${item.id}`}
+                                      value={item.id}
+                                      disabled={item.id === compareOccA.id}
+                                    >
+                                      {formatOccurrenceOption(item, idx)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            </div>
+                          </div>
+
+                          {/* Modal Scrollable Content */}
+                          <div className="p-5 overflow-y-auto space-y-5 flex-1 min-h-0">
+                            {/* Differential Metrics Comparison Table */}
+                            <div className="border border-slate-200 rounded-lg overflow-hidden">
+                              <table className="w-full text-left border-collapse text-[11px] font-mono">
+                                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                                  <tr>
+                                    <th className="py-2 px-3 font-semibold">
+                                      {isZh ? '对比维度' : 'Metric'}
+                                    </th>
+                                    <th className="py-2 px-3 font-semibold text-right text-indigo-700">
+                                      {isZh ? '触发 A' : 'Occurrence A'}
+                                    </th>
+                                    <th className="py-2 px-3 font-semibold text-right text-rose-700">
+                                      {isZh ? '触发 B' : 'Occurrence B'}
+                                    </th>
+                                    <th className="py-2 px-3 font-semibold text-right">
+                                      {isZh ? '差值 (B - A)' : 'Diff (B - A)'}
+                                    </th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  <tr>
+                                    <td className="py-2 px-3 font-semibold text-slate-800">
+                                      {isZh ? '触发峰值分数' : 'Trigger Peak Score'}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      {compareOccA.startScore.toFixed(2)} -&gt;{' '}
+                                      <span className="font-bold">
+                                        {compareOccA.curScore.toFixed(2)}
+                                      </span>
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      {compareOccB.startScore.toFixed(2)} -&gt;{' '}
+                                      <span className="font-bold">
+                                        {compareOccB.curScore.toFixed(2)}
+                                      </span>
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums font-semibold text-slate-700">
+                                      {formatSignedNumber(curScoreDiff)} pts
+                                    </td>
+                                  </tr>
+                                  <tr>
+                                    <td className="py-2 px-3 font-semibold text-slate-800">
+                                      {isZh ? '分数涨幅 (Delta)' : 'Score Delta'}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      +{compareOccA.delta.toFixed(2)} pts
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      +{compareOccB.delta.toFixed(2)} pts
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums font-semibold text-slate-700">
+                                      {formatSignedNumber(deltaDiff)} pts
+                                    </td>
+                                  </tr>
+                                  <tr>
+                                    <td className="py-2 px-3 font-semibold text-slate-800">
+                                      {isZh ? '连升步数' : 'Consecutive Streak'}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      {compareOccA.consecutiveIncreases}x
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      {compareOccB.consecutiveIncreases}x
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums font-semibold text-slate-700">
+                                      {streakDiff > 0 ? `+${streakDiff}` : streakDiff}x
+                                    </td>
+                                  </tr>
+                                  <tr>
+                                    <td className="py-2 px-3 font-semibold text-slate-800">
+                                      {isZh ? '连升持续时长' : 'Streak Duration'}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      {formatStreakDuration(compareOccA.streakDurationMs)}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      {formatStreakDuration(compareOccB.streakDurationMs)}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums font-semibold text-slate-700">
+                                      {durationDiffMs === 0
+                                        ? '0s'
+                                        : `${durationDiffMs > 0 ? '+' : '-'}${formatStreakDuration(
+                                            Math.abs(durationDiffMs)
+                                          )}`}
+                                    </td>
+                                  </tr>
+                                  <tr>
+                                    <td className="py-2 px-3 font-semibold text-slate-800">
+                                      {isZh ? '触发置信度 & 30s 密度' : 'Confidence & 30s Density'}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      {compareOccA.triggerConfidencePct}% (
+                                      {compareOccA.preceding30sDensityPerSec.toFixed(2)}/s)
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-slate-900">
+                                      {compareOccB.triggerConfidencePct}% (
+                                      {compareOccB.preceding30sDensityPerSec.toFixed(2)}/s)
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums font-semibold text-slate-700">
+                                      {confidenceDiffPct > 0
+                                        ? `+${confidenceDiffPct}`
+                                        : confidenceDiffPct}
+                                      %
+                                    </td>
+                                  </tr>
+                                </tbody>
+                              </table>
+                            </div>
+
+                            {/* Overlaid Score Trajectory Chart */}
+                            <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <h4 className="text-xs font-bold text-slate-900">
+                                    {isZh
+                                      ? '分数变化轨迹叠加对比 (Score Trajectories)'
+                                      : 'Overlaid Score Trajectories'}
+                                  </h4>
+                                  <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-500">
+                                    <span className="inline-flex items-center gap-1.5 text-indigo-700 font-semibold">
+                                      <span className="w-3 h-0.5 bg-indigo-600 inline-block" />
+                                      <span>
+                                        {isZh ? 'A 实线' : 'A'} ({compareOccA.timeMs})
+                                      </span>
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 text-rose-700 font-semibold">
+                                      <span className="w-3 h-0.5 bg-rose-600 inline-block" />
+                                      <span>
+                                        {isZh ? 'B 虚线' : 'B'} ({compareOccB.timeMs})
+                                      </span>
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 text-[11px] font-mono">
+                                  <button
+                                    type="button"
+                                    onClick={() => setTrendCompareChartAxis('steps')}
+                                    className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                                      trendCompareChartAxis === 'steps'
+                                        ? 'bg-white text-slate-900 shadow-xs'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                  >
+                                    {isZh ? '按步序对齐' : 'Aligned Steps'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setTrendCompareChartAxis('progress')}
+                                    className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                                      trendCompareChartAxis === 'progress'
+                                        ? 'bg-white text-slate-900 shadow-xs'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                  >
+                                    {isZh ? '归一化进度 %' : 'Normalized %'}
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="h-56 w-full">
+                                <ResponsiveContainer width="100%" height="100%">
+                                  <ComposedChart
+                                    data={chartRows}
+                                    margin={{ top: 10, right: 16, left: -12, bottom: 4 }}
+                                  >
+                                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                                    <XAxis
+                                      dataKey="axisLabel"
+                                      tick={{ fontSize: 10, fill: '#64748b' }}
+                                      axisLine={{ stroke: '#cbd5e1' }}
+                                      tickLine={false}
+                                    />
+                                    <YAxis
+                                      tick={{ fontSize: 10, fill: '#64748b' }}
+                                      axisLine={false}
+                                      tickLine={false}
+                                      domain={['auto', 'auto']}
+                                    />
+                                    <Tooltip
+                                      content={({ active, payload }) => {
+                                        if (!active || !payload || payload.length === 0) {
+                                          return null;
+                                        }
+                                        const pt = payload[0]?.payload as
+                                          | TrendComparisonPoint
+                                          | undefined;
+                                        if (!pt) return null;
+                                        return (
+                                          <div className="rounded-lg border border-slate-200 bg-white/95 px-3 py-2 shadow-lg text-[11px] font-mono space-y-1.5">
+                                            <div className="font-bold text-slate-900 border-b border-slate-100 pb-1">
+                                              {trendCompareChartAxis === 'steps'
+                                                ? `${isZh ? '步骤' : 'Step'} ${pt.stepIndex}`
+                                                : `${isZh ? '连升进度' : 'Progress'} ${pt.axisLabel}`}
+                                            </div>
+                                            {pt.scoreA !== null && (
+                                              <div className="space-y-0.5">
+                                                <div className="flex items-center justify-between gap-4 text-indigo-700 font-semibold tabular-nums">
+                                                  <span>A · {pt.eventA ?? '—'}</span>
+                                                  <span>
+                                                    {pt.scoreA.toFixed(2)} pts
+                                                    {pt.stepDeltaA !== null &&
+                                                      ` (${pt.stepDeltaA >= 0 ? '+' : ''}${pt.stepDeltaA.toFixed(2)})`}
+                                                  </span>
+                                                </div>
+                                                {pt.timeA && (
+                                                  <div className="text-[10px] text-slate-400 tabular-nums">
+                                                    {pt.timeA}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            )}
+                                            {pt.scoreB !== null && (
+                                              <div className="space-y-0.5 pt-1 border-t border-slate-100">
+                                                <div className="flex items-center justify-between gap-4 text-rose-700 font-semibold tabular-nums">
+                                                  <span>B · {pt.eventB ?? '—'}</span>
+                                                  <span>
+                                                    {pt.scoreB.toFixed(2)} pts
+                                                    {pt.stepDeltaB !== null &&
+                                                      ` (${pt.stepDeltaB >= 0 ? '+' : ''}${pt.stepDeltaB.toFixed(2)})`}
+                                                  </span>
+                                                </div>
+                                                {pt.timeB && (
+                                                  <div className="text-[10px] text-slate-400 tabular-nums">
+                                                    {pt.timeB}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            )}
+                                          </div>
+                                        );
+                                      }}
+                                    />
+                                    <ReferenceLine
+                                      y={highBatteryImpactThreshold}
+                                      stroke="#d97706"
+                                      strokeDasharray="4 4"
+                                      label={{
+                                        value: `High >= ${highBatteryImpactThreshold}`,
+                                        position: 'insideTopRight',
+                                        fill: '#b45309',
+                                        fontSize: 10,
+                                      }}
+                                    />
+                                    <Line
+                                      type="monotone"
+                                      dataKey="scoreA"
+                                      name={isZh ? '触发 A' : 'Occurrence A'}
+                                      stroke="#4f46e5"
+                                      strokeWidth={2.5}
+                                      dot={{ r: 3.5, fill: '#4f46e5', stroke: '#ffffff', strokeWidth: 1.5 }}
+                                      activeDot={{ r: 5 }}
+                                      connectNulls={false}
+                                      isAnimationActive={false}
+                                    />
+                                    <Line
+                                      type="monotone"
+                                      dataKey="scoreB"
+                                      name={isZh ? '触发 B' : 'Occurrence B'}
+                                      stroke="#e11d48"
+                                      strokeWidth={2.5}
+                                      strokeDasharray="6 3"
+                                      dot={{ r: 3.5, fill: '#e11d48', stroke: '#ffffff', strokeWidth: 1.5 }}
+                                      activeDot={{ r: 5 }}
+                                      connectNulls={false}
+                                      isAnimationActive={false}
+                                    />
+                                  </ComposedChart>
+                                </ResponsiveContainer>
+                              </div>
+                            </div>
+
+                            {/* Event Trail Overlap Summary */}
+                            <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                <span className="font-bold text-slate-800">
+                                  {isZh ? '事件链差异概览:' : 'Event Trail Diff:'}
+                                </span>
+                                <span className="text-emerald-700 font-semibold">
+                                  {isZh ? '共有' : 'Shared'}:{' '}
+                                  {trailDiff.sharedEvents.length > 0
+                                    ? trailDiff.sharedEvents.join(', ')
+                                    : isZh
+                                      ? '无'
+                                      : 'None'}
+                                </span>
+                                <span aria-hidden="true" className="text-slate-300">
+                                  ·
+                                </span>
+                                <span className="text-indigo-700">
+                                  {isZh ? '仅 A' : 'Only A'}:{' '}
+                                  {trailDiff.onlyInA.length > 0
+                                    ? trailDiff.onlyInA.join(', ')
+                                    : '—'}
+                                </span>
+                                <span aria-hidden="true" className="text-slate-300">
+                                  ·
+                                </span>
+                                <span className="text-rose-700">
+                                  {isZh ? '仅 B' : 'Only B'}:{' '}
+                                  {trailDiff.onlyInB.length > 0
+                                    ? trailDiff.onlyInB.join(', ')
+                                    : '—'}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Side-by-Side Event Trails & Step Trajectories */}
+                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
+                              {renderComparisonColumn(compareOccA, trajA, 'A')}
+                              {renderComparisonColumn(compareOccB, trajB, 'B')}
+                            </div>
+                          </div>
+
+                          {/* Modal Footer */}
+                          <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+                            <span className="text-[11px] font-mono text-slate-500">
+                              {isZh
+                                ? '支持上方下拉切换任意两条不同的 High Usage Trend 触发记录进行对比'
+                                : 'Use the selectors above to compare any two distinct High Usage Trend occurrences'}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={handleClearCompareOccurrences}
+                                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors cursor-pointer"
+                              >
+                                {isZh ? '清空选择并关闭' : 'Clear & Close'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setTrendCompareModalOpen(false)}
+                                className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium transition-colors cursor-pointer"
+                              >
+                                {isZh ? '完成' : 'Done'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}
