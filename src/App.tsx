@@ -50,10 +50,21 @@ import {
   YAxis,
 } from 'recharts';
 import { PROJECT_FILES } from './moduleFiles';
+import {
+  clearTrendOccurrencesIdbBackups,
+  computeTrendOccurrencesSignature,
+  type HighUsageTrendOccurrence,
+  mergeRecoveredTrendOccurrences,
+  readLatestTrendOccurrencesIdbBackup,
+  sanitizeTrendOccurrenceList,
+  TREND_OCCURRENCE_MAX_ITEMS,
+  type TrendSpikePoint,
+  writeTrendOccurrencesIdbBackup,
+} from './trendBackupIdb';
 import { buildZipBlob } from './zipBuilder';
 
 type UiLang = 'zh' | 'en';
-type HudTheme = 'MIUIX' | 'MD3';
+type HudTheme = 'MIUIX' | 'MD3' | 'LIQUID_GLASS';
 type HudDockEdge = 'NONE' | 'LEFT' | 'RIGHT';
 type ActiveView = 'simulator' | 'trend_analysis' | 'files' | 'spec';
 type DevEventType =
@@ -94,12 +105,6 @@ interface EnergyTimelineEntry {
   fgDispatches: number;
   netReqs: number;
   estimatedMah: number;
-}
-
-interface TrendSpikePoint {
-  time: string;
-  score: number;
-  event: string;
 }
 
 function buildTrendSpikePoints(
@@ -801,86 +806,11 @@ function loadPersistedHighUsageTrendEnabled(): boolean {
 
 const TREND_OCCURRENCES_STORAGE_KEY = 'gemini_eye_trend_occurrences';
 
-interface HighUsageTrendOccurrence {
-  id: string;
-  consecutiveIncreases: number;
-  thresholdAtTrigger: number;
-  startScore: number;
-  curScore: number;
-  delta: number;
-  windowSec: number;
-  timeMs: string;
-  sessionTag: string;
-  events: string[];
-  scores: TrendSpikePoint[];
-  triggeredAtMs: number;
-  wasHighBatteryImpact: boolean;
-  highBatteryThresholdAtTrigger: number;
-  triggerConfidencePct: number;
-  preceding30sEvents: number;
-  preceding30sDensityPerSec: number;
-  streakDurationMs: number;
-  streakStartTimeMs: string;
-  note?: string;
-  noteUpdatedAtMs?: number;
-}
-
 function parsePersistedTrendOccurrences(raw: string | null): HighUsageTrendOccurrence[] {
   if (!raw || raw.trim() === '') return [];
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const valid: HighUsageTrendOccurrence[] = [];
-    for (const item of parsed) {
-      if (
-        !item ||
-        typeof item !== 'object' ||
-        typeof item.id !== 'string' ||
-        typeof item.triggeredAtMs !== 'number' ||
-        !Number.isFinite(item.triggeredAtMs)
-      ) {
-        continue;
-      }
-      valid.push({
-        id: item.id,
-        consecutiveIncreases: Number(item.consecutiveIncreases) || 0,
-        thresholdAtTrigger: Number(item.thresholdAtTrigger) || 3,
-        startScore: Number(item.startScore) || 0,
-        curScore: Number(item.curScore) || 0,
-        delta: Number(item.delta) || 0,
-        windowSec: Number(item.windowSec) || 0,
-        timeMs: typeof item.timeMs === 'string' ? item.timeMs : '',
-        sessionTag: typeof item.sessionTag === 'string' ? item.sessionTag : 'default',
-        events: Array.isArray(item.events)
-          ? item.events.filter((ev: unknown): ev is string => typeof ev === 'string')
-          : [],
-        scores: Array.isArray(item.scores)
-          ? item.scores.filter(
-              (pt: unknown): pt is TrendSpikePoint =>
-                Boolean(pt) &&
-                typeof pt === 'object' &&
-                typeof (pt as TrendSpikePoint).score === 'number' &&
-                typeof (pt as TrendSpikePoint).time === 'string'
-            )
-          : [],
-        triggeredAtMs: item.triggeredAtMs,
-        wasHighBatteryImpact: Boolean(item.wasHighBatteryImpact),
-        highBatteryThresholdAtTrigger: Number(item.highBatteryThresholdAtTrigger) || 75,
-        triggerConfidencePct: Number(item.triggerConfidencePct) || 0,
-        preceding30sEvents: Number(item.preceding30sEvents) || 0,
-        preceding30sDensityPerSec: Number(item.preceding30sDensityPerSec) || 0,
-        streakDurationMs: Number(item.streakDurationMs) || 0,
-        streakStartTimeMs: typeof item.streakStartTimeMs === 'string' ? item.streakStartTimeMs : '',
-        ...(typeof item.note === 'string' && item.note.trim().length > 0
-          ? { note: item.note }
-          : {}),
-        ...(typeof item.noteUpdatedAtMs === 'number' && Number.isFinite(item.noteUpdatedAtMs)
-          ? { noteUpdatedAtMs: item.noteUpdatedAtMs }
-          : {}),
-      });
-      if (valid.length >= 20) break;
-    }
-    return valid;
+    return sanitizeTrendOccurrenceList(parsed);
   } catch {
     return [];
   }
@@ -1225,6 +1155,14 @@ export default function App() {
   const [highUsageTrendOccurrences, setHighUsageTrendOccurrences] = useState<
     HighUsageTrendOccurrence[]
   >(loadPersistedTrendOccurrences);
+  const highUsageTrendOccurrencesRef = useRef<HighUsageTrendOccurrence[]>(
+    highUsageTrendOccurrences
+  );
+  highUsageTrendOccurrencesRef.current = highUsageTrendOccurrences;
+  const explicitTrendResetAtMsRef = useRef<number>(0);
+  const lastIdbBackupSignatureRef = useRef<string>(
+    computeTrendOccurrencesSignature(highUsageTrendOccurrences)
+  );
   const [trendOccurrencesExpanded, setTrendOccurrencesExpanded] = useState<boolean>(true);
   const [trendOccurrenceTimeRange, setTrendOccurrenceTimeRange] = useState<
     '15M' | '1H' | '6H' | '24H' | 'ALL'
@@ -1299,6 +1237,9 @@ export default function App() {
     { ts: Date.now() - 6_000, score: 0.52, event: 'APP_OPEN' },
     { ts: Date.now() - 1_000, score: 0.52, event: 'INIT_BASELINE' },
   ]);
+  const [trendChartWindowMinutes, setTrendChartWindowMinutes] = useState<5 | 15>(5);
+  const trendChartWindowMinutesRef = useRef<5 | 15>(trendChartWindowMinutes);
+  trendChartWindowMinutesRef.current = trendChartWindowMinutes;
   const [highUsageTrendChartHistory, setHighUsageTrendChartHistory] = useState<TrendWindowChartPoint[]>(() =>
     buildTrendWindowChartSeries(
       energyTrendWindowRef.current,
@@ -1717,6 +1658,7 @@ export default function App() {
 
   const HEARTBEAT_ENERGY_SURGE_DELTA = 15;
   const ENERGY_TREND_WINDOW_MS = 5 * 60 * 1000;
+  const ENERGY_TREND_HISTORY_MAX_MS = 15 * 60 * 1000;
   const ENERGY_MA_WINDOW_SIZE = 4;
   const ENERGY_SPIKE_SENSITIVITY_DELTA = 5.0;
   latestEnergyScoreRef.current = energyImpactScore;
@@ -1806,11 +1748,21 @@ export default function App() {
       // Ignore storage quota or sandbox restrictions
     }
     const nowTs = Date.now();
-    const pruned = energyTrendWindowRef.current.filter(
+    const prunedHistory = energyTrendWindowRef.current.filter(
+      (sample) => nowTs - sample.ts <= ENERGY_TREND_HISTORY_MAX_MS
+    );
+    energyTrendWindowRef.current = prunedHistory;
+    const chartWindowMs = trendChartWindowMinutesRef.current * 60 * 1000;
+    const visibleChartSamples = prunedHistory.filter(
+      (sample) => nowTs - sample.ts <= chartWindowMs
+    );
+    setHighUsageTrendChartHistory(
+      buildTrendWindowChartSeries(visibleChartSamples, normalized, normalizedDelta)
+    );
+
+    const pruned = prunedHistory.filter(
       (sample) => nowTs - sample.ts <= ENERGY_TREND_WINDOW_MS
     );
-    energyTrendWindowRef.current = pruned;
-    setHighUsageTrendChartHistory(buildTrendWindowChartSeries(pruned, normalized, normalizedDelta));
 
     let streak = 0;
     let startIdx = Math.max(0, pruned.length - 1);
@@ -1917,6 +1869,31 @@ export default function App() {
       }
     }
   }, [trendConsecutiveThreshold, trendMinDelta, highUsageTrendEnabled]);
+
+  useEffect(() => {
+    const syncChartWindow = () => {
+      const nowTs = Date.now();
+      const prunedHistory = energyTrendWindowRef.current.filter(
+        (sample) => nowTs - sample.ts <= ENERGY_TREND_HISTORY_MAX_MS
+      );
+      energyTrendWindowRef.current = prunedHistory;
+      const chartWindowMs = trendChartWindowMinutes * 60 * 1000;
+      const visibleSamples = prunedHistory.filter(
+        (sample) => nowTs - sample.ts <= chartWindowMs
+      );
+      setHighUsageTrendChartHistory(
+        buildTrendWindowChartSeries(
+          visibleSamples,
+          clampTrendConsecutiveThreshold(trendConsecutiveThresholdRef.current),
+          clampTrendMinDelta(trendMinDeltaRef.current)
+        )
+      );
+    };
+
+    syncChartWindow();
+    const timer = window.setInterval(syncChartWindow, 15000);
+    return () => window.clearInterval(timer);
+  }, [trendChartWindowMinutes]);
 
   useEffect(() => {
     const normalizedSec = clampTrendAutoDismissSec(trendAutoDismissSec);
@@ -2659,13 +2636,111 @@ export default function App() {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(
           TREND_OCCURRENCES_STORAGE_KEY,
-          JSON.stringify(highUsageTrendOccurrences.slice(0, 20))
+          JSON.stringify(highUsageTrendOccurrences.slice(0, TREND_OCCURRENCE_MAX_ITEMS))
         );
       }
     } catch {
       // Ignore storage quota or sandbox restrictions
     }
   }, [highUsageTrendOccurrences]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const recovered = await readLatestTrendOccurrencesIdbBackup();
+      if (cancelled || explicitTrendResetAtMsRef.current > 0) return;
+
+      if (!recovered || recovered.explicitReset || recovered.occurrences.length === 0) {
+        if (!recovered && highUsageTrendOccurrencesRef.current.length > 0) {
+          const seeded = await writeTrendOccurrencesIdbBackup(
+            highUsageTrendOccurrencesRef.current,
+            { isCheckpoint: true }
+          );
+          if (seeded) {
+            lastIdbBackupSignatureRef.current = computeTrendOccurrencesSignature(
+              highUsageTrendOccurrencesRef.current
+            );
+          }
+        }
+        return;
+      }
+
+      setHighUsageTrendOccurrences((prev) => {
+        if (explicitTrendResetAtMsRef.current > 0) return prev;
+        const merged = mergeRecoveredTrendOccurrences(prev, recovered.occurrences);
+        const prevSig = computeTrendOccurrencesSignature(prev);
+        const mergedSig = computeTrendOccurrencesSignature(merged);
+        if (prevSig === mergedSig) return prev;
+        lastIdbBackupSignatureRef.current = mergedSig;
+        return merged;
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (highUsageTrendOccurrences.length === 0) return;
+    const signature = computeTrendOccurrencesSignature(highUsageTrendOccurrences);
+    if (signature === lastIdbBackupSignatureRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      const current = highUsageTrendOccurrencesRef.current;
+      if (current.length === 0) return;
+      void writeTrendOccurrencesIdbBackup(current).then((ok) => {
+        if (ok) {
+          lastIdbBackupSignatureRef.current = computeTrendOccurrencesSignature(current);
+        }
+      });
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [highUsageTrendOccurrences]);
+
+  useEffect(() => {
+    const PERIODIC_BACKUP_INTERVAL_MS = 30000;
+
+    const flushBackup = (isCheckpoint: boolean) => {
+      const current = highUsageTrendOccurrencesRef.current;
+      if (current.length === 0) return;
+      const sig = computeTrendOccurrencesSignature(current);
+      if (!isCheckpoint && sig === lastIdbBackupSignatureRef.current) return;
+      void writeTrendOccurrencesIdbBackup(current, { isCheckpoint }).then((ok) => {
+        if (ok) {
+          lastIdbBackupSignatureRef.current = sig;
+        }
+      });
+    };
+
+    const intervalId = window.setInterval(() => {
+      flushBackup(true);
+    }, PERIODIC_BACKUP_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        flushBackup(false);
+      }
+    };
+
+    const handlePageHide = () => {
+      flushBackup(false);
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      window.clearInterval(intervalId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -2996,7 +3071,11 @@ export default function App() {
     setHighUsageTrendChartHistory(buildTrendWindowChartSeries(resetBaseline, minStreak, minDelta));
     setTrendAlertRemainingSec(null);
     setHighUsageTrendAlert(null);
+    explicitTrendResetAtMsRef.current = Date.now();
+    highUsageTrendOccurrencesRef.current = [];
+    lastIdbBackupSignatureRef.current = 'empty';
     setHighUsageTrendOccurrences([]);
+    void clearTrendOccurrencesIdbBackups();
     setEditingTrendNoteId(null);
     setTrendNoteDraft('');
 
@@ -3154,7 +3233,9 @@ export default function App() {
       'occurrence_id',
       'triggered_at_iso',
       'triggered_time_ms',
+      'sessionTag',
       'session_tag',
+      'account_label',
       'streak_count',
       'streak_threshold_at_trigger',
       'min_delta_threshold',
@@ -3177,6 +3258,18 @@ export default function App() {
 
     const rows = targetList.map((occ) => {
       const triggeredAtIso = new Date(occ.triggeredAtMs).toISOString();
+      const resolvedSessionTag =
+        typeof occ.sessionTag === 'string' && occ.sessionTag.trim().length > 0
+          ? occ.sessionTag.trim()
+          : 'default';
+      const matchedAccount = ACCOUNT_SESSIONS.find(
+        (acc) => acc.sessionTag === resolvedSessionTag
+      );
+      const accountLabel = matchedAccount
+        ? isZh
+          ? matchedAccount.accountLabelZh
+          : matchedAccount.accountLabelEn
+        : resolvedSessionTag;
       const eventTrail = occ.events.length > 0 ? occ.events.join(' -> ') : 'N/A';
       const spikePath =
         occ.scores.length > 0
@@ -3186,7 +3279,9 @@ export default function App() {
         occ.id,
         triggeredAtIso,
         occ.timeMs,
-        occ.sessionTag,
+        resolvedSessionTag,
+        resolvedSessionTag,
+        accountLabel,
         String(occ.consecutiveIncreases),
         String(occ.thresholdAtTrigger),
         trendMinDelta.toFixed(2),
@@ -3517,15 +3612,19 @@ export default function App() {
     const minStreak = trendConsecutiveThresholdRef.current;
     const minDelta = clampTrendMinDelta(trendMinDeltaRef.current);
     const nowTs = Date.now();
-    const pruned = energyTrendWindowRef.current.filter(
-      (sample) => nowTs - sample.ts <= ENERGY_TREND_WINDOW_MS
+    const prunedHistory = energyTrendWindowRef.current.filter(
+      (sample) => nowTs - sample.ts <= ENERGY_TREND_HISTORY_MAX_MS
     );
-    const lastSample = pruned[pruned.length - 1];
+    const lastSample = prunedHistory[prunedHistory.length - 1];
+    const chartWindowMs = trendChartWindowMinutesRef.current * 60 * 1000;
 
     if (lastSample && curScore === lastSample.score) {
-      energyTrendWindowRef.current = pruned;
+      energyTrendWindowRef.current = prunedHistory;
+      const visibleSamples = prunedHistory.filter(
+        (sample) => nowTs - sample.ts <= chartWindowMs
+      );
       setHighUsageTrendChartHistory(
-        buildTrendWindowChartSeries(pruned, minStreak, minDelta)
+        buildTrendWindowChartSeries(visibleSamples, minStreak, minDelta)
       );
       return;
     }
@@ -3537,10 +3636,11 @@ export default function App() {
       highUsageTrendAlertedStreakRef.current = 0;
     }
 
-    const updated = [...pruned, { ts: nowTs, score: curScore, event: eventName }];
+    const updated = [...prunedHistory, { ts: nowTs, score: curScore, event: eventName }];
     energyTrendWindowRef.current = updated;
+    const visibleSamples = updated.filter((sample) => nowTs - sample.ts <= chartWindowMs);
     setHighUsageTrendChartHistory(
-      buildTrendWindowChartSeries(updated, minStreak, minDelta)
+      buildTrendWindowChartSeries(visibleSamples, minStreak, minDelta)
     );
 
     if (!highUsageTrendEnabledRef.current) {
@@ -3550,10 +3650,15 @@ export default function App() {
       return;
     }
 
+    const detectionWindow = updated.filter(
+      (sample) => nowTs - sample.ts <= ENERGY_TREND_WINDOW_MS
+    );
+
     let consecutiveIncreases = 0;
-    let streakStartIdx = updated.length - 1;
-    for (let i = updated.length - 1; i > 0; i--) {
-      const stepDelta = Math.round((updated[i].score - updated[i - 1].score) * 100) / 100;
+    let streakStartIdx = detectionWindow.length - 1;
+    for (let i = detectionWindow.length - 1; i > 0; i--) {
+      const stepDelta =
+        Math.round((detectionWindow[i].score - detectionWindow[i - 1].score) * 100) / 100;
       if (stepDelta >= minDelta) {
         consecutiveIncreases += 1;
         streakStartIdx = i - 1;
@@ -3562,11 +3667,11 @@ export default function App() {
       }
     }
 
-    if (consecutiveIncreases < minStreak) {
+    if (consecutiveIncreases < minStreak || detectionWindow.length === 0) {
       return;
     }
 
-    const startSample = updated[streakStartIdx];
+    const startSample = detectionWindow[streakStartIdx];
     const cooldownMs = clampTrendNotificationDelaySec(trendNotificationDelaySecRef.current) * 1000;
     const isSameStreakInCooldown =
       cooldownMs > 0 &&
@@ -3596,8 +3701,8 @@ export default function App() {
       const windowSec = Math.max(1, Math.round((nowTs - startSample.ts) / 1000));
       const timeMs = formatFullTimestampMs(new Date(nowTs));
       const sess = activeSessionRef.current.sessionTag;
-      const trailEvents = updated.slice(streakStartIdx).map((s) => s.event);
-      const spikeSlice = updated.slice(Math.max(0, streakStartIdx - 1));
+      const trailEvents = detectionWindow.slice(streakStartIdx).map((s) => s.event);
+      const spikeSlice = detectionWindow.slice(Math.max(0, streakStartIdx - 1));
       const spikeScores = buildTrendSpikePoints(spikeSlice);
 
       setHighUsageTrendAlert({
@@ -3615,7 +3720,7 @@ export default function App() {
 
       const highThresholdAtTrigger = highBatteryImpactThresholdRef.current;
       const wasHighBatteryImpact = curScore >= highThresholdAtTrigger;
-      const confidence = computeTriggerConfidenceFromWindow(updated, nowTs);
+      const confidence = computeTriggerConfidenceFromWindow(detectionWindow, nowTs);
       const streakDurationMs = Math.max(0, nowTs - startSample.ts);
       const streakStartTimeMs = formatFullTimestampMs(new Date(startSample.ts));
       setHighUsageTrendOccurrences((prev) => [
@@ -3816,12 +3921,16 @@ export default function App() {
       `[高能耗阈值触发 · >=${highBatteryImpactThreshold}] 突发全量协议重放与 ProtoBuf 流解码导致 Energy Score 越过高阈值；${
         hudTheme === 'MIUIX'
           ? 'MIUIX 主题已自动激活柔和背景模糊呼吸动画 (backdrop-blur breathe)'
-          : '当前为 MD3 主题（切换至 MIUIX 可预览模糊呼吸动画）'
+          : hudTheme === 'LIQUID_GLASS'
+          ? 'Liquid Glass 液态玻璃主题已自动激活高饱和折射呼吸光效 (refract breathe)'
+          : '当前为 MD3 主题（切换至 MIUIX 或 Liquid Glass 可预览模糊呼吸动画）'
       }`,
       `[High Energy Threshold Crossed · >=${highBatteryImpactThreshold}] Burst full-protocol replay & ProtoBuf decoding pushed Energy Score above threshold; ${
         hudTheme === 'MIUIX'
           ? 'MIUIX HUD subtle backdrop-blur animation activated'
-          : 'switch HUD theme to MIUIX to preview backdrop-blur animation'
+          : hudTheme === 'LIQUID_GLASS'
+          ? 'Liquid Glass specular refraction animation activated'
+          : 'switch HUD theme to MIUIX or Liquid Glass to preview backdrop-blur animation'
       }`,
       'warn'
     );
@@ -4017,7 +4126,29 @@ export default function App() {
     const blurPx = Math.round(4 + norm * 28);
     const satVal = (1.05 + norm * 0.45).toFixed(2);
 
-    if (hudTheme === 'MIUIX') {
+    if (hudTheme === 'LIQUID_GLASS') {
+      const lgBlurPx = Math.round(8 + norm * 28);
+      const lgSatVal = (1.45 + norm * 0.45).toFixed(2);
+      const lgTopAlpha = Math.min(0.72, Math.max(0.18, alpha * (simDarkTheme ? 0.46 : 0.62)));
+      const lgMidAlpha = Math.min(0.60, Math.max(0.12, alpha * (simDarkTheme ? 0.30 : 0.42)));
+      const lgBotAlpha = Math.min(0.68, Math.max(0.16, alpha * (simDarkTheme ? 0.42 : 0.56)));
+      capsule.style.backgroundColor = 'transparent';
+      capsule.style.backgroundImage = simDarkTheme
+        ? `linear-gradient(155deg, rgba(148, 210, 255, ${lgTopAlpha.toFixed(2)}) 0%, rgba(15, 23, 42, ${lgMidAlpha.toFixed(2)}) 52%, rgba(56, 189, 248, ${lgBotAlpha.toFixed(2)}) 100%)`
+        : `linear-gradient(155deg, rgba(255, 255, 255, ${lgTopAlpha.toFixed(2)}) 0%, rgba(224, 242, 254, ${lgMidAlpha.toFixed(2)}) 55%, rgba(255, 255, 255, ${lgBotAlpha.toFixed(2)}) 100%)`;
+      capsule.style.boxShadow = simDarkTheme
+        ? '0 10px 28px -4px rgba(2, 6, 23, 0.55), inset 0 1px 1.5px rgba(255, 255, 255, 0.45), inset 0 -1px 1.5px rgba(103, 232, 249, 0.25)'
+        : '0 10px 26px -4px rgba(15, 23, 42, 0.16), inset 0 1.5px 1.5px rgba(255, 255, 255, 0.92), inset 0 -1px 1.5px rgba(56, 189, 248, 0.24)';
+      const filterVal = `blur(${lgBlurPx}px) saturate(${lgSatVal}) brightness(${simDarkTheme ? '1.08' : '1.04'})`;
+      capsule.style.backdropFilter = filterVal;
+      (capsule.style as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter = filterVal;
+      capsule.style.setProperty('--lg-blur-min', `${Math.max(6, lgBlurPx - 6)}px`);
+      capsule.style.setProperty('--lg-blur-max', `${lgBlurPx + 8}px`);
+      capsule.style.setProperty('--lg-sat-min', (1.40 + norm * 0.30).toFixed(2));
+      capsule.style.setProperty('--lg-sat-max', (1.72 + norm * 0.48).toFixed(2));
+    } else if (hudTheme === 'MIUIX') {
+      capsule.style.backgroundImage = '';
+      capsule.style.boxShadow = '';
       capsule.style.backgroundColor = simDarkTheme
         ? `rgba(24, 24, 27, ${alpha.toFixed(2)})`
         : `rgba(255, 255, 255, ${alpha.toFixed(2)})`;
@@ -4029,6 +4160,8 @@ export default function App() {
       capsule.style.setProperty('--miuix-sat-min', (1.0 + norm * 0.25).toFixed(2));
       capsule.style.setProperty('--miuix-sat-max', (1.18 + norm * 0.42).toFixed(2));
     } else {
+      capsule.style.backgroundImage = '';
+      capsule.style.boxShadow = '';
       capsule.style.backgroundColor = simDarkTheme
         ? `rgba(41, 37, 51, ${alpha.toFixed(2)})`
         : `rgba(245, 239, 251, ${alpha.toFixed(2)})`;
@@ -4120,7 +4253,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'Gemini-Eye-v2.1.0-Android-Project.zip';
+    link.download = 'Gemini-Eye-v2.1.58-Android-Project.zip';
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -4996,6 +5129,9 @@ export default function App() {
     if (hudTheme === 'MD3') {
       return simDarkTheme ? 'bg-violet-300' : 'bg-violet-600';
     }
+    if (hudTheme === 'LIQUID_GLASS') {
+      return simDarkTheme ? 'bg-cyan-300' : 'bg-cyan-600';
+    }
     return simDarkTheme ? 'bg-sky-400' : 'bg-blue-500';
   };
 
@@ -5014,8 +5150,18 @@ export default function App() {
       hudTheme === 'MIUIX' && isHighBatteryImpact && !isSessionDeepCleaned
         ? 'animate-miuix-energy-blur'
         : '';
+    const liquidGlassBreatheClass =
+      hudTheme === 'LIQUID_GLASS' && isHighBatteryImpact && !isSessionDeepCleaned
+        ? 'animate-liquid-glass-breathe'
+        : '';
 
     if (isStaleOffline) {
+      if (hudTheme === 'LIQUID_GLASS') {
+        const base = simDarkTheme
+          ? 'backdrop-blur-2xl border-white/35 text-slate-300'
+          : 'backdrop-blur-2xl border-white/80 text-slate-600';
+        return liquidGlassBreatheClass ? `${base} ${liquidGlassBreatheClass}` : base;
+      }
       if (hudTheme === 'MIUIX') {
         const base = simDarkTheme
           ? 'bg-zinc-900/80 backdrop-blur-xl border-slate-500/40 text-slate-400 shadow-lg shadow-black/40'
@@ -5025,6 +5171,12 @@ export default function App() {
       return simDarkTheme
         ? 'bg-[#292533]/95 border-gray-500/45 text-gray-400 shadow-md shadow-black/40'
         : 'bg-[#F5EFFB]/95 border-gray-400/50 text-gray-500 shadow-md shadow-indigo-950/10';
+    }
+    if (hudTheme === 'LIQUID_GLASS') {
+      const base = simDarkTheme
+        ? 'backdrop-blur-2xl border-white/40 text-white'
+        : 'backdrop-blur-2xl border-white/85 text-slate-950';
+      return [base, highLoadClass, liquidGlassBreatheClass].filter(Boolean).join(' ');
     }
     if (hudTheme === 'MIUIX') {
       const base = simDarkTheme
@@ -5042,6 +5194,9 @@ export default function App() {
     if (isStaleOffline) {
       return simDarkTheme ? 'text-slate-400' : 'text-slate-500';
     }
+    if (hudTheme === 'LIQUID_GLASS') {
+      return simDarkTheme ? 'text-cyan-100/90' : 'text-slate-700';
+    }
     if (hudTheme === 'MIUIX') {
       return simDarkTheme ? 'text-slate-400' : 'text-slate-500';
     }
@@ -5049,6 +5204,9 @@ export default function App() {
   }, [hudTheme, simDarkTheme, isStaleOffline]);
 
   const capsuleTrackClass = useMemo(() => {
+    if (hudTheme === 'LIQUID_GLASS') {
+      return simDarkTheme ? 'bg-white/25' : 'bg-cyan-950/15';
+    }
     if (hudTheme === 'MIUIX') {
       return simDarkTheme ? 'bg-white/20' : 'bg-slate-900/15';
     }
@@ -5060,6 +5218,11 @@ export default function App() {
       return simDarkTheme
         ? 'text-slate-400 hover:bg-white/10 active:bg-white/20'
         : 'text-slate-500 hover:bg-slate-900/10 active:bg-slate-900/15';
+    }
+    if (hudTheme === 'LIQUID_GLASS') {
+      return simDarkTheme
+        ? 'text-cyan-100 hover:bg-white/20 active:bg-white/30'
+        : 'text-cyan-800 hover:bg-white/50 active:bg-white/70';
     }
     if (hudTheme === 'MIUIX') {
       return simDarkTheme
@@ -5082,7 +5245,7 @@ export default function App() {
           <div className="mt-1 text-xs text-slate-500">
             <span>Zero-Background · API 102 + 82</span>
             <span aria-hidden="true"> · </span>
-            <span>v2.1.0</span>
+            <span>v2.1.58</span>
           </div>
         </div>
 
@@ -5158,7 +5321,7 @@ export default function App() {
           >
             <FolderGit2 className="w-4 h-4 shrink-0" />
             <span className="truncate">
-              {isZh ? 'v2.1.0 零后台动态会话架构' : 'v2.1.0 Zero-Background Spec'}
+              {isZh ? 'v2.1.58 零后台动态会话架构' : 'v2.1.58 Zero-Background Spec'}
             </span>
           </button>
         </nav>
@@ -5213,8 +5376,8 @@ export default function App() {
                 : activeView === 'files'
                 ? currentFile.path
                 : isZh
-                ? 'v2.1.0 零后台与动态多账号架构说明'
-                : 'v2.1.0 Zero-Background & Dynamic Session Spec'}
+                ? 'v2.1.58 零后台与动态多账号架构说明'
+                : 'v2.1.58 Zero-Background & Dynamic Session Spec'}
             </span>
           </div>
 
@@ -5227,11 +5390,11 @@ export default function App() {
             <span>
               {zipDownloaded
                 ? isZh
-                  ? '已导出 v2.1.0 工程 .zip'
-                  : 'v2.1.0 .zip Downloaded'
+                  ? '已导出 v2.1.58 工程 .zip'
+                  : 'v2.1.58 .zip Downloaded'
                 : isZh
-                ? '导出 v2.1.0 Android 工程 (.zip)'
-                : 'Export v2.1.0 Project (.zip)'}
+                ? '导出 v2.1.58 Android 工程 (.zip)'
+                : 'Export v2.1.58 Project (.zip)'}
             </span>
           </button>
         </header>
@@ -5438,8 +5601,8 @@ export default function App() {
                 <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
                   <div className="text-sm font-semibold text-slate-900">
                     {isZh
-                      ? '3. 双语标签 (i18n) 与双主题引擎 (MIUIX vs MD3)'
-                      : '3. Dual Language (i18n) & Theme Engine (MIUIX vs MD3)'}
+                      ? '3. 双语标签 (i18n) 与三主题引擎 (MIUIX / MD3 / Liquid Glass)'
+                      : '3. Dual Language (i18n) & Theme Engine (MIUIX / MD3 / Liquid Glass)'}
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -5477,46 +5640,65 @@ export default function App() {
                       <div className="text-xs text-slate-500 mb-1.5">
                         {isZh ? '胶囊视觉引擎' : 'Capsule Theme Engine'}
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-lg">
+                      <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
                         <button
                           type="button"
                           onClick={() => setHudTheme('MIUIX')}
-                          className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                          className={`py-1.5 px-1.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap truncate ${
                             hudTheme === 'MIUIX'
                               ? 'bg-sky-600 text-white'
                               : 'text-slate-600 hover:text-slate-900'
                           }`}
                         >
-                          MIUIX 毛玻璃
+                          {isZh ? 'MIUIX 毛玻璃' : 'MIUIX'}
                         </button>
                         <button
                           type="button"
                           onClick={() => setHudTheme('MD3')}
-                          className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                          className={`py-1.5 px-1.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap truncate ${
                             hudTheme === 'MD3'
                               ? 'bg-violet-600 text-white'
                               : 'text-slate-600 hover:text-slate-900'
                           }`}
                         >
-                          MD3 动态取色
+                          {isZh ? 'MD3 动态色' : 'MD3'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setHudTheme('LIQUID_GLASS')}
+                          className={`py-1.5 px-1.5 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap truncate ${
+                            hudTheme === 'LIQUID_GLASS'
+                              ? 'bg-cyan-600 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {isZh ? '液态玻璃' : 'Liquid Glass'}
                         </button>
                       </div>
                     </div>
                   </div>
 
-                  {/* Real-time HUD Opacity & MIUIX Blur Intensity */}
+                  {/* Real-time HUD Opacity & Glass Blur Intensity */}
                   <div className="pt-2 border-t border-slate-100 space-y-2">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-medium text-slate-700">
-                        {isZh ? 'HUD 不透明度 & MIUIX 模糊强度' : 'HUD Opacity & MIUIX Blur Intensity'}
+                        {hudTheme === 'LIQUID_GLASS'
+                          ? isZh
+                            ? 'HUD 不透明度 & 液态玻璃折射'
+                            : 'HUD Opacity & Liquid Glass Refraction'
+                          : isZh
+                          ? 'HUD 不透明度 & MIUIX 模糊强度'
+                          : 'HUD Opacity & MIUIX Blur Intensity'}
                       </span>
                       <div className="flex items-center gap-2 font-mono text-[11px]">
                         <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 font-semibold">
                           {hudOpacity}%
                         </span>
-                        {hudTheme === 'MIUIX' && (
+                        {(hudTheme === 'MIUIX' || hudTheme === 'LIQUID_GLASS') && (
                           <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
-                            Blur {miuixBlurPx}px
+                            {hudTheme === 'LIQUID_GLASS'
+                              ? `Refract ${miuixBlurPx + 4}px`
+                              : `Blur ${miuixBlurPx}px`}
                           </span>
                         )}
                         <button
@@ -5774,7 +5956,7 @@ export default function App() {
                                 <button
                                   type="button"
                                   onClick={() => setHudTheme('MIUIX')}
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                                     hudTheme === 'MIUIX'
                                       ? 'bg-sky-600 text-white'
                                       : simDarkTheme
@@ -5787,7 +5969,7 @@ export default function App() {
                                 <button
                                   type="button"
                                   onClick={() => setHudTheme('MD3')}
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                                     hudTheme === 'MD3'
                                       ? 'bg-violet-600 text-white'
                                       : simDarkTheme
@@ -5797,16 +5979,40 @@ export default function App() {
                                 >
                                   MD3
                                 </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setHudTheme('LIQUID_GLASS')}
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                    hudTheme === 'LIQUID_GLASS'
+                                      ? 'bg-cyan-600 text-white'
+                                      : simDarkTheme
+                                      ? 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                                      : 'bg-slate-100 text-slate-600 hover:text-slate-900'
+                                  }`}
+                                >
+                                  {isZh ? '液态玻璃' : 'Liquid Glass'}
+                                </button>
                               </div>
                             </div>
 
                             <div className="space-y-1">
                               <div className="flex items-center justify-between gap-2 text-[11px]">
                                 <span className="font-medium">
-                                  {isZh ? 'HUD 不透明度 (MIUIX 模糊强度)' : 'HUD Opacity (MIUIX Blur Intensity)'}
+                                  {hudTheme === 'LIQUID_GLASS'
+                                    ? isZh
+                                      ? 'HUD 不透明度 (Liquid Glass 折射)'
+                                      : 'HUD Opacity (Liquid Glass Refraction)'
+                                    : isZh
+                                    ? 'HUD 不透明度 (MIUIX 模糊强度)'
+                                    : 'HUD Opacity (MIUIX Blur Intensity)'}
                                 </span>
                                 <span className="font-mono text-[10px] text-sky-500 font-semibold">
-                                  {hudOpacity}%{hudTheme === 'MIUIX' ? ` · ${miuixBlurPx}px` : ''}
+                                  {hudOpacity}%
+                                  {hudTheme === 'LIQUID_GLASS'
+                                    ? ` · ${miuixBlurPx + 4}px`
+                                    : hudTheme === 'MIUIX'
+                                    ? ` · ${miuixBlurPx}px`
+                                    : ''}
                                 </span>
                               </div>
                               <div className="flex items-center gap-2">
@@ -6524,6 +6730,17 @@ export default function App() {
                             }`
                       } ${capsuleContainerClass}`}
                     >
+                      {/* Specular top rim sheen for Liquid Glass mode */}
+                      {hudTheme === 'LIQUID_GLASS' && (
+                        <span
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute inset-x-3 top-0.5 h-1/2 rounded-full bg-gradient-to-b ${
+                            simDarkTheme
+                              ? 'from-white/25 via-cyan-200/10 to-transparent'
+                              : 'from-white/75 via-white/25 to-transparent'
+                          }`}
+                        />
+                      )}
                       {/* Clipped radial tap ripple layer */}
                       <span
                         aria-hidden="true"
@@ -6538,6 +6755,10 @@ export default function App() {
                                 ? simDarkTheme
                                   ? 'bg-violet-300/40'
                                   : 'bg-violet-600/25'
+                                : hudTheme === 'LIQUID_GLASS'
+                                ? simDarkTheme
+                                  ? 'bg-cyan-300/45'
+                                  : 'bg-cyan-500/30'
                                 : simDarkTheme
                                 ? 'bg-sky-300/40'
                                 : 'bg-sky-500/30'
@@ -6567,11 +6788,19 @@ export default function App() {
                           ? simDarkTheme
                             ? 'stroke-violet-300'
                             : 'stroke-violet-600'
+                          : hudTheme === 'LIQUID_GLASS'
+                          ? simDarkTheme
+                            ? 'stroke-cyan-300'
+                            : 'stroke-cyan-600'
                           : simDarkTheme
                           ? 'stroke-sky-400'
                           : 'stroke-blue-500';
                         const trackStrokeClass =
-                          hudTheme === 'MIUIX'
+                          hudTheme === 'LIQUID_GLASS'
+                            ? simDarkTheme
+                              ? 'stroke-white/25'
+                              : 'stroke-cyan-950/15'
+                            : hudTheme === 'MIUIX'
                             ? simDarkTheme
                               ? 'stroke-white/15'
                               : 'stroke-slate-900/12'
@@ -7476,8 +7705,8 @@ export default function App() {
                           logDevEvent(
                             'PROTO_SCAN',
                             activeSession.sessionTag,
-                            `开发控制台诊断心跳测试: QuotaCoreEngine (v2.1.0) 桥接正常，当前会话指纹 [${activeSession.sessionTag}]`,
-                            `Dev console diagnostic ping: QuotaCoreEngine (v2.1.0) bridge verified, session fingerprint [${activeSession.sessionTag}]`,
+                            `开发控制台诊断心跳测试: QuotaCoreEngine (v2.1.58) 桥接正常，当前会话指纹 [${activeSession.sessionTag}]`,
+                            `Dev console diagnostic ping: QuotaCoreEngine (v2.1.58) bridge verified, session fingerprint [${activeSession.sessionTag}]`,
                             'info'
                           )
                         }
@@ -7521,7 +7750,11 @@ export default function App() {
                           lastTrendAlertStreakStartTsRef.current = null;
                           setEnergySurgeAlert(null);
                           setHighUsageTrendAlert(null);
+                          explicitTrendResetAtMsRef.current = Date.now();
+                          highUsageTrendOccurrencesRef.current = [];
+                          lastIdbBackupSignatureRef.current = 'empty';
                           setHighUsageTrendOccurrences([]);
+                          void clearTrendOccurrencesIdbBackups();
                           const d = new Date();
                           const pad = (n: number) => String(n).padStart(2, '0');
                           const resetTimeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
@@ -7586,9 +7819,15 @@ export default function App() {
                         >
                           Energy Impact: {energyImpactRating} · MA({ENERGY_MA_WINDOW_SIZE})={smoothedEnergyScore} (Raw {energyImpactScore})
                         </span>
-                        {isHighBatteryImpact && hudTheme === 'MIUIX' && (
+                        {isHighBatteryImpact && (hudTheme === 'MIUIX' || hudTheme === 'LIQUID_GLASS') && (
                           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 animate-pulse">
-                            {isZh ? 'MIUIX 毛玻璃呼吸动画已激活' : 'MIUIX Blur Animation Active'}
+                            {hudTheme === 'LIQUID_GLASS'
+                              ? isZh
+                                ? 'Liquid Glass 液态折射动画已激活'
+                                : 'Liquid Glass Refraction Active'
+                              : isZh
+                              ? 'MIUIX 毛玻璃呼吸动画已激活'
+                              : 'MIUIX Blur Animation Active'}
                           </span>
                         )}
                       </div>
@@ -7751,8 +7990,8 @@ export default function App() {
                       </div>
                       <div className="text-[10px] text-slate-400 font-mono">
                         {isZh
-                          ? '已自动持久化至 localStorage（刷新保留）；实时联动警戒参考线、Spike Bypass、高能耗告警及 MIUIX 呼吸模糊动画'
-                          : 'Persisted automatically to localStorage across refreshes; updates chart line, spike bypass, alerts & MIUIX blur live'}
+                          ? '已自动持久化至 localStorage（刷新保留）；实时联动警戒参考线、Spike Bypass、高能耗告警及 MIUIX / Liquid Glass 呼吸动画'
+                          : 'Persisted automatically to localStorage across refreshes; updates chart line, spike bypass, alerts & MIUIX / Liquid Glass blur live'}
                       </div>
                     </div>
 
@@ -7946,27 +8185,39 @@ export default function App() {
                             </div>
                           </div>
 
-                          {/* Secondary Line Chart: 5-Minute Rolling Window High Usage Trend Streak */}
+                          {/* Secondary Line Chart: Rolling Window High Usage Trend Streak (5m / 15m History Toggle) */}
                           {(() => {
                             const latestTrendPoint =
                               highUsageTrendChartHistory[highUsageTrendChartHistory.length - 1];
                             const currentStreak = latestTrendPoint?.streak ?? 0;
                             const isStreakAlert =
                               highUsageTrendEnabled && currentStreak >= trendConsecutiveThreshold;
+                            const peakStreakInWindow = highUsageTrendChartHistory.reduce(
+                              (max, pt) => Math.max(max, pt.streak),
+                              0
+                            );
+                            const triggerHitsInWindow = highUsageTrendChartHistory.filter(
+                              (pt) => pt.alertTriggered
+                            ).length;
+                            const totalRetained15mCount = energyTrendWindowRef.current.length;
                             return (
                               <div className="rounded-lg bg-slate-950/80 border border-rose-500/25 p-3 space-y-2">
                                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                                  <div className="flex items-center gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
                                     <span className="font-mono font-semibold text-rose-300">
-                                      {isZh
-                                        ? 'High Usage Trend · 5分钟滑动窗口连续上升'
-                                        : 'High Usage Trend · 5m Rolling Streak'}
+                                      {trendChartWindowMinutes === 15
+                                        ? isZh
+                                          ? 'High Usage Trend · 15分钟会话历史趋势'
+                                          : 'High Usage Trend · 15m Session History'
+                                        : isZh
+                                          ? 'High Usage Trend · 5分钟滑动窗口连续上升'
+                                          : 'High Usage Trend · 5m Rolling Streak'}
                                     </span>
                                     <span
-                                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                                      className={`text-[10px] font-mono tabular-nums ${
                                         isStreakAlert
-                                          ? 'bg-rose-500/20 text-rose-200 border-rose-400/50 font-semibold'
-                                          : 'bg-slate-800 text-slate-300 border-slate-700'
+                                          ? 'text-rose-200 font-semibold'
+                                          : 'text-slate-300'
                                       }`}
                                     >
                                       {!highUsageTrendEnabled
@@ -7978,12 +8229,64 @@ export default function App() {
                                           : `Streak ${currentStreak}/${trendConsecutiveThreshold}x`}
                                     </span>
                                   </div>
-                                  <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono text-slate-400">
-                                    <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
+
+                                  <div
+                                    role="group"
+                                    aria-label={isZh ? '趋势图表窗口切换' : 'Trend Chart History Window'}
+                                    className="inline-flex items-center gap-0.5 rounded-md bg-slate-900 border border-slate-800 p-0.5 shrink-0"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => setTrendChartWindowMinutes(5)}
+                                      aria-pressed={trendChartWindowMinutes === 5}
+                                      className={`px-2 py-0.5 text-[10px] font-mono rounded transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-400 ${
+                                        trendChartWindowMinutes === 5
+                                          ? 'bg-rose-500/25 text-rose-200 border border-rose-400/50 font-semibold'
+                                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                                      }`}
+                                    >
+                                      {isZh ? '5m 滚动' : '5m Rolling'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setTrendChartWindowMinutes(15)}
+                                      aria-pressed={trendChartWindowMinutes === 15}
+                                      className={`px-2 py-0.5 text-[10px] font-mono rounded transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-400 ${
+                                        trendChartWindowMinutes === 15
+                                          ? 'bg-rose-500/25 text-rose-200 border border-rose-400/50 font-semibold'
+                                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                                      }`}
+                                    >
+                                      {isZh ? '15m 历史' : '15m History'}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400 tabular-nums">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-slate-400">
+                                    <span>
+                                      {isZh
+                                        ? `${highUsageTrendChartHistory.length} 采样`
+                                        : `${highUsageTrendChartHistory.length} pts`}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>
+                                      {isZh ? `峰值 ${peakStreakInWindow}x` : `Peak ${peakStreakInWindow}x`}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>
+                                      {isZh
+                                        ? `触发 ${triggerHitsInWindow} 次`
+                                        : `${triggerHitsInWindow} alert${triggerHitsInWindow === 1 ? '' : 's'}`}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-slate-300">
                                       {isZh
                                         ? `灵敏度 Δ>=+${trendMinDelta.toFixed(2)}`
                                         : `Min Δ>=+${trendMinDelta.toFixed(2)}`}
                                     </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-3">
                                     <span className="inline-flex items-center gap-1">
                                       <span className="w-2.5 h-0.5 bg-rose-400" />
                                       {isZh ? '连续上升计数' : 'Increase Streak'}
@@ -7995,144 +8298,189 @@ export default function App() {
                                   </div>
                                 </div>
 
-                                <div className="w-full h-44">
-                                  <ResponsiveContainer width="100%" height="100%">
-                                    <LineChart
-                                      data={highUsageTrendChartHistory}
-                                      margin={{ top: 8, right: 4, left: -18, bottom: 2 }}
-                                    >
-                                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                                      <XAxis
-                                        dataKey="time"
-                                        tick={{ fill: '#64748b', fontSize: 10 }}
-                                        stroke="#334155"
-                                      />
-                                      <YAxis
-                                        yAxisId="streak"
-                                        allowDecimals={false}
-                                        domain={[
-                                          0,
-                                          (dataMax: number) => Math.max(trendConsecutiveThreshold + 1, 4, Math.ceil(dataMax + 1)),
-                                        ]}
-                                        tick={{ fill: '#fda4af', fontSize: 10 }}
-                                        stroke="#4c0519"
-                                      />
-                                      <YAxis
-                                        yAxisId="score"
-                                        orientation="right"
-                                        domain={[0, (dataMax: number) => Math.max(10, Math.ceil(dataMax * 1.15))]}
-                                        tick={{ fill: '#7dd3fc', fontSize: 10 }}
-                                        stroke="#1e293b"
-                                      />
-                                      <Tooltip
-                                        content={({ active, payload, label }) => {
-                                          if (!active || !payload || payload.length === 0) return null;
-                                          const pt = payload[0]?.payload as TrendWindowChartPoint | undefined;
-                                          if (!pt) return null;
-                                          return (
-                                            <div className="rounded-lg border border-rose-500/40 bg-slate-950 px-2.5 py-1.5 text-[11px] font-mono shadow-lg">
-                                              <div className="text-slate-400">
-                                                {label} · {pt.event}
-                                              </div>
-                                              <div
-                                                className={
-                                                  pt.alertTriggered
-                                                    ? 'text-rose-300 font-bold'
-                                                    : 'text-rose-200 font-semibold'
-                                                }
-                                              >
-                                                Consecutive Streak: {pt.streak}/{trendConsecutiveThreshold}x{' '}
-                                                {pt.alertTriggered ? '(HIGH USAGE TREND)' : ''}
-                                              </div>
-                                              <div className="text-sky-300 text-[10px]">
-                                                Energy Score: {pt.score} ({pt.deltaFromPrev >= 0 ? '+' : ''}
-                                                {pt.deltaFromPrev.toFixed(2)} pts)
-                                              </div>
-                                            </div>
-                                          );
-                                        }}
-                                      />
-                                      <ReferenceLine
-                                        yAxisId="streak"
-                                        y={trendConsecutiveThreshold}
-                                        stroke="#fb7185"
-                                        strokeDasharray="4 4"
-                                        label={{
-                                          value: `Alert >= ${trendConsecutiveThreshold}x`,
-                                          position: 'insideTopRight',
-                                          fill: '#fda4af',
-                                          fontSize: 10,
-                                        }}
-                                      />
-                                      <Line
-                                        yAxisId="score"
-                                        type="monotone"
-                                        dataKey="score"
-                                        name={isZh ? '能耗评分' : 'Energy Score'}
-                                        stroke="#38bdf8"
-                                        strokeWidth={1.5}
-                                        strokeDasharray="3 3"
-                                        dot={false}
-                                        isAnimationActive={false}
-                                      />
-                                      <Line
-                                        yAxisId="streak"
-                                        type="linear"
-                                        dataKey="streak"
-                                        name={isZh ? '连续上升次数' : 'Increase Streak'}
-                                        stroke="#fb7185"
-                                        strokeWidth={2.4}
-                                        isAnimationActive={false}
-                                        dot={(dotProps) => {
-                                          const { cx, cy, index, payload } = dotProps;
-                                          if (typeof cx !== 'number' || typeof cy !== 'number') {
-                                            return <g key={`trend-empty-${index ?? 0}`} />;
-                                          }
-                                          const pt = payload as TrendWindowChartPoint | undefined;
-                                          const isAlert = Boolean(pt?.alertTriggered);
-                                          if (isAlert) {
+                                {highUsageTrendChartHistory.length === 0 ? (
+                                  <div className="w-full h-44 flex flex-col items-center justify-center rounded-md border border-dashed border-slate-800 bg-slate-900/40 px-4 text-center space-y-2">
+                                    <div className="text-[11px] font-mono text-slate-300">
+                                      {isZh
+                                        ? `最近 ${trendChartWindowMinutes} 分钟内暂无连续上升趋势采样`
+                                        : `No streak samples recorded in the last ${trendChartWindowMinutes} minutes`}
+                                    </div>
+                                    {trendChartWindowMinutes === 5 && totalRetained15mCount > 0 ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => setTrendChartWindowMinutes(15)}
+                                        className="px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 text-[10px] font-mono cursor-pointer transition-colors"
+                                      >
+                                        {isZh
+                                          ? `切换至 15m 历史查看 (${totalRetained15mCount} 条)`
+                                          : `Switch to 15m History (${totalRetained15mCount} pts)`}
+                                      </button>
+                                    ) : (
+                                      <div className="text-[10px] font-mono text-slate-500">
+                                        {isZh
+                                          ? '触发查询、账号切换或上方模拟按钮即可实时绘制连升曲线。'
+                                          : 'Trigger queries, account switches, or simulator actions above to populate the chart.'}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="w-full h-44">
+                                    <ResponsiveContainer width="100%" height="100%">
+                                      <LineChart
+                                        data={highUsageTrendChartHistory}
+                                        margin={{ top: 8, right: 4, left: -18, bottom: 2 }}
+                                      >
+                                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                                        <XAxis
+                                          dataKey="time"
+                                          minTickGap={trendChartWindowMinutes === 15 ? 26 : 16}
+                                          tick={{ fill: '#64748b', fontSize: 10 }}
+                                          stroke="#334155"
+                                        />
+                                        <YAxis
+                                          yAxisId="streak"
+                                          allowDecimals={false}
+                                          domain={[
+                                            0,
+                                            (dataMax: number) =>
+                                              Math.max(
+                                                trendConsecutiveThreshold + 1,
+                                                4,
+                                                Math.ceil(dataMax + 1)
+                                              ),
+                                          ]}
+                                          tick={{ fill: '#fda4af', fontSize: 10 }}
+                                          stroke="#4c0519"
+                                        />
+                                        <YAxis
+                                          yAxisId="score"
+                                          orientation="right"
+                                          domain={[
+                                            0,
+                                            (dataMax: number) => Math.max(10, Math.ceil(dataMax * 1.15)),
+                                          ]}
+                                          tick={{ fill: '#7dd3fc', fontSize: 10 }}
+                                          stroke="#1e293b"
+                                        />
+                                        <Tooltip
+                                          content={({ active, payload, label }) => {
+                                            if (!active || !payload || payload.length === 0) return null;
+                                            const pt = payload[0]?.payload as
+                                              | TrendWindowChartPoint
+                                              | undefined;
+                                            if (!pt) return null;
                                             return (
-                                              <g
-                                                key={`trend-alert-dot-${index ?? cx}`}
-                                                className="animate-trend-raw-entrance"
-                                              >
-                                                <circle
-                                                  cx={cx}
-                                                  cy={cy}
-                                                  r={7.5}
-                                                  fill="none"
-                                                  stroke="#fb7185"
-                                                  strokeWidth={1.5}
-                                                  className="animate-trend-marker-beacon"
-                                                />
-                                                <circle
-                                                  cx={cx}
-                                                  cy={cy}
-                                                  r={4.5}
-                                                  fill="#f43f5e"
-                                                  stroke="#0f172a"
-                                                  strokeWidth={1.5}
-                                                />
-                                              </g>
+                                              <div className="rounded-lg border border-rose-500/40 bg-slate-950 px-2.5 py-1.5 text-[11px] font-mono shadow-lg tabular-nums">
+                                                <div className="text-slate-400">
+                                                  {label} · {pt.event} · {trendChartWindowMinutes}m
+                                                </div>
+                                                <div
+                                                  className={
+                                                    pt.alertTriggered
+                                                      ? 'text-rose-300 font-bold'
+                                                      : 'text-rose-200 font-semibold'
+                                                  }
+                                                >
+                                                  Consecutive Streak: {pt.streak}/
+                                                  {trendConsecutiveThreshold}x{' '}
+                                                  {pt.alertTriggered ? '(HIGH USAGE TREND)' : ''}
+                                                </div>
+                                                <div className="text-sky-300 text-[10px]">
+                                                  Energy Score: {pt.score} (
+                                                  {pt.deltaFromPrev >= 0 ? '+' : ''}
+                                                  {pt.deltaFromPrev.toFixed(2)} pts)
+                                                </div>
+                                              </div>
                                             );
-                                          }
-                                          return (
-                                            <circle
-                                              key={`trend-dot-${index ?? cx}`}
-                                              cx={cx}
-                                              cy={cy}
-                                              r={3}
-                                              fill="#fb7185"
-                                              stroke="#0f172a"
-                                              strokeWidth={1.5}
-                                            />
-                                          );
-                                        }}
-                                        activeDot={{ r: 5.5, fill: '#f43f5e', stroke: '#0f172a', strokeWidth: 1.5 }}
-                                      />
-                                    </LineChart>
-                                  </ResponsiveContainer>
-                                </div>
+                                          }}
+                                        />
+                                        <ReferenceLine
+                                          yAxisId="streak"
+                                          y={trendConsecutiveThreshold}
+                                          stroke="#fb7185"
+                                          strokeDasharray="4 4"
+                                          label={{
+                                            value: `Alert >= ${trendConsecutiveThreshold}x`,
+                                            position: 'insideTopRight',
+                                            fill: '#fda4af',
+                                            fontSize: 10,
+                                          }}
+                                        />
+                                        <Line
+                                          yAxisId="score"
+                                          type="monotone"
+                                          dataKey="score"
+                                          name={isZh ? '能耗评分' : 'Energy Score'}
+                                          stroke="#38bdf8"
+                                          strokeWidth={1.5}
+                                          strokeDasharray="3 3"
+                                          dot={false}
+                                          isAnimationActive={false}
+                                        />
+                                        <Line
+                                          yAxisId="streak"
+                                          type="linear"
+                                          dataKey="streak"
+                                          name={isZh ? '连续上升次数' : 'Increase Streak'}
+                                          stroke="#fb7185"
+                                          strokeWidth={2.4}
+                                          isAnimationActive={false}
+                                          dot={(dotProps) => {
+                                            const { cx, cy, index, payload } = dotProps;
+                                            if (typeof cx !== 'number' || typeof cy !== 'number') {
+                                              return <g key={`trend-empty-${index ?? 0}`} />;
+                                            }
+                                            const pt = payload as TrendWindowChartPoint | undefined;
+                                            const isAlert = Boolean(pt?.alertTriggered);
+                                            if (isAlert) {
+                                              return (
+                                                <g
+                                                  key={`trend-alert-dot-${index ?? cx}`}
+                                                  className="animate-trend-raw-entrance"
+                                                >
+                                                  <circle
+                                                    cx={cx}
+                                                    cy={cy}
+                                                    r={7.5}
+                                                    fill="none"
+                                                    stroke="#fb7185"
+                                                    strokeWidth={1.5}
+                                                    className="animate-trend-marker-beacon"
+                                                  />
+                                                  <circle
+                                                    cx={cx}
+                                                    cy={cy}
+                                                    r={4.5}
+                                                    fill="#f43f5e"
+                                                    stroke="#0f172a"
+                                                    strokeWidth={1.5}
+                                                  />
+                                                </g>
+                                              );
+                                            }
+                                            return (
+                                              <circle
+                                                key={`trend-dot-${index ?? cx}`}
+                                                cx={cx}
+                                                cy={cy}
+                                                r={3}
+                                                fill="#fb7185"
+                                                stroke="#0f172a"
+                                                strokeWidth={1.5}
+                                              />
+                                            );
+                                          }}
+                                          activeDot={{
+                                            r: 5.5,
+                                            fill: '#f43f5e',
+                                            stroke: '#0f172a',
+                                            strokeWidth: 1.5,
+                                          }}
+                                        />
+                                      </LineChart>
+                                    </ResponsiveContainer>
+                                  </div>
+                                )}
                               </div>
                             );
                           })()}
@@ -8431,7 +8779,7 @@ export default function App() {
                         ? '提示：点击上方模拟器的「发送提问」或切换账号，此处将实时展示对应的出站 Hook 拦截流'
                         : 'Tip: Click "Send Query" or switch Google accounts above to see real-time outbound hook interceptions'}
                     </span>
-                    <span className="font-mono">QuotaCoreEngine v2.1.0</span>
+                    <span className="font-mono">QuotaCoreEngine v2.1.58</span>
                   </div>
                 </div>
               )}
@@ -12376,8 +12724,8 @@ export default function App() {
               <div>
                 <h1 className="text-2xl font-bold tracking-tight text-slate-900">
                   {isZh
-                    ? 'v2.1.0 零后台生命周期与动态 Authorization/Cookie 会话拦截架构'
-                    : 'v2.1.0 Zero-Background Lifecycle & Dynamic Session Interception'}
+                    ? 'v2.1.58 零后台生命周期与动态 Authorization/Cookie 会话拦截架构'
+                    : 'v2.1.58 Zero-Background Lifecycle & Dynamic Session Interception'}
                 </h1>
                 <p className="mt-1.5 text-sm text-slate-600 max-w-3xl leading-relaxed">
                   {isZh
