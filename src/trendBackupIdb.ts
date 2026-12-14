@@ -4,6 +4,10 @@ export interface TrendSpikePoint {
   event: string;
 }
 
+export type TrendOccurrenceStatus = 'active' | 'archived';
+
+export const TREND_ARCHIVE_AGE_MS = 24 * 60 * 60 * 1000;
+
 export interface HighUsageTrendOccurrence {
   id: string;
   consecutiveIncreases: number;
@@ -24,6 +28,8 @@ export interface HighUsageTrendOccurrence {
   preceding30sDensityPerSec: number;
   streakDurationMs: number;
   streakStartTimeMs: string;
+  status?: TrendOccurrenceStatus;
+  archivedAtMs?: number;
   note?: string;
   noteUpdatedAtMs?: number;
 }
@@ -50,6 +56,69 @@ export interface RecoveredTrendBackup {
   explicitReset: boolean;
 }
 
+export interface TrendArchiveReconciliationResult {
+  items: HighUsageTrendOccurrence[];
+  newlyArchivedCount: number;
+  normalizedCount: number;
+  archivedTotalCount: number;
+}
+
+export function reconcileTrendOccurrencesArchiveStatus(
+  occurrences: HighUsageTrendOccurrence[],
+  nowMs: number = Date.now(),
+  maxActiveAgeMs: number = TREND_ARCHIVE_AGE_MS
+): TrendArchiveReconciliationResult {
+  let newlyArchivedCount = 0;
+  let normalizedCount = 0;
+  let archivedTotalCount = 0;
+
+  const items = occurrences.map((occ) => {
+    const isOlderThanThreshold =
+      Number.isFinite(occ.triggeredAtMs) && nowMs - occ.triggeredAtMs > maxActiveAgeMs;
+    const isAlreadyArchived = occ.status === 'archived';
+
+    if (isAlreadyArchived) {
+      archivedTotalCount += 1;
+      if (occ.archivedAtMs === undefined) {
+        normalizedCount += 1;
+        return {
+          ...occ,
+          status: 'archived' as const,
+          archivedAtMs: nowMs,
+        };
+      }
+      return occ;
+    }
+
+    if (isOlderThanThreshold) {
+      newlyArchivedCount += 1;
+      archivedTotalCount += 1;
+      return {
+        ...occ,
+        status: 'archived' as const,
+        archivedAtMs: occ.archivedAtMs ?? nowMs,
+      };
+    }
+
+    if (occ.status !== 'active') {
+      normalizedCount += 1;
+      return {
+        ...occ,
+        status: 'active' as const,
+      };
+    }
+
+    return occ;
+  });
+
+  return {
+    items,
+    newlyArchivedCount,
+    normalizedCount,
+    archivedTotalCount,
+  };
+}
+
 export function sanitizeTrendOccurrenceList(raw: unknown): HighUsageTrendOccurrence[] {
   if (!Array.isArray(raw)) return [];
   const valid: HighUsageTrendOccurrence[] = [];
@@ -64,6 +133,10 @@ export function sanitizeTrendOccurrenceList(raw: unknown): HighUsageTrendOccurre
       continue;
     }
     const candidate = item as HighUsageTrendOccurrence;
+    const normalizedStatus: TrendOccurrenceStatus =
+      candidate.status === 'archived' ? 'archived' : 'active';
+    const hasValidArchivedAtMs =
+      typeof candidate.archivedAtMs === 'number' && Number.isFinite(candidate.archivedAtMs);
     valid.push({
       id: candidate.id,
       consecutiveIncreases: Number(candidate.consecutiveIncreases) || 0,
@@ -95,6 +168,10 @@ export function sanitizeTrendOccurrenceList(raw: unknown): HighUsageTrendOccurre
       streakDurationMs: Number(candidate.streakDurationMs) || 0,
       streakStartTimeMs:
         typeof candidate.streakStartTimeMs === 'string' ? candidate.streakStartTimeMs : '',
+      status: normalizedStatus,
+      ...(normalizedStatus === 'archived' && hasValidArchivedAtMs
+        ? { archivedAtMs: candidate.archivedAtMs }
+        : {}),
       ...(typeof candidate.note === 'string' && candidate.note.trim().length > 0
         ? { note: candidate.note }
         : {}),
@@ -114,7 +191,7 @@ export function computeTrendOccurrencesSignature(occurrences: HighUsageTrendOccu
     .slice(0, TREND_OCCURRENCE_MAX_ITEMS)
     .map(
       (o) =>
-        `${o.id}:${o.triggeredAtMs}:${o.curScore}:${o.consecutiveIncreases}:${o.noteUpdatedAtMs ?? 0}:${o.note ?? ''}`
+        `${o.id}:${o.triggeredAtMs}:${o.curScore}:${o.consecutiveIncreases}:${o.status ?? 'active'}:${o.archivedAtMs ?? 0}:${o.noteUpdatedAtMs ?? 0}:${o.note ?? ''}`
     )
     .join('|');
 }
@@ -140,10 +217,18 @@ export function mergeRecoveredTrendOccurrences(
     const existingNoteTs = existing.noteUpdatedAtMs ?? 0;
     const useExistingNote =
       existingNoteTs > itemNoteTs || (!item.note && typeof existing.note === 'string');
+    const resolvedArchived =
+      item.status === 'archived' || existing.status === 'archived';
+    const resolvedArchivedAtMs =
+      item.archivedAtMs ?? existing.archivedAtMs;
 
     byId.set(item.id, {
       ...existing,
       ...item,
+      status: resolvedArchived ? 'archived' : 'active',
+      ...(resolvedArchived && resolvedArchivedAtMs !== undefined
+        ? { archivedAtMs: resolvedArchivedAtMs }
+        : {}),
       ...(useExistingNote && existing.note
         ? {
             note: existing.note,

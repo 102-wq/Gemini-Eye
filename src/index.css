@@ -163,6 +163,17 @@
   }
 }
 
+@keyframes compare-chart-mode-enter {
+  0% {
+    opacity: 0.25;
+    transform: translateY(5px) scale(0.992);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @layer utilities {
   .animate-high-load-shadow {
     animation: hud-high-load-pulse 1s ease-in-out infinite;
@@ -235,6 +246,10 @@
   .animate-trend-refline-entrance {
     animation: trend-refline-entrance 460ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
   }
+
+  .animate-compare-chart-mode {
+    animation: compare-chart-mode-enter 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -246,7 +261,8 @@
   .animate-trend-raw-entrance,
   .animate-trend-marker-halo-live,
   .animate-trend-corridor-entrance,
-  .animate-trend-refline-entrance {
+  .animate-trend-refline-entrance,
+  .animate-compare-chart-mode {
     animation: none !important;
     opacity: 1 !important;
     transform: none !important;
